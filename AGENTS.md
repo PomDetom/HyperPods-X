@@ -32,3 +32,9 @@
   - `app/`：用户界面（miuix & iOS 双风格）、设置逻辑、服务管理与设备交互。
 - **外部依赖**：Glasmio 仓库地址严格为 `https://github.com/NEORUAA/Glasmio`。
 - **质量门禁**：修改必须保持单测通过：`./gradlew :app:testDebugUnitTest :core:protocol:test :core:wire:testDebugUnitTest`。
+
+## 3. AACP 专项开发
+
+- 当前架构与维护入口见 [工程文档](docs/README.md)，阶段目标与验收见 [AACP 宿主迁移路线](docs/roadmap/aacp-host-migration.md)。
+- 按 [专项开发流程](docs/engineering/development-workflow.md) 执行分析功能、寻找最优实现、方案选择、实现。会话所有权、Binder 契约、ROM 抑制、配置迁移和回滚边界由用户确认，常规实现选择由开发者记录并推进。
+- 涉及跨模块能力、非显然缺陷、架构迁移、兼容选择、工程流程或测试策略时，先找相关 [Agent Notes](.agents/notes/README.md)。当前行为和操作方法维护在 `docs/`。长期决策理由、取舍及复审条件维护在 `.agents/notes/`。修改 Notes 后执行 `python scripts/verify-agent-notes.py`。

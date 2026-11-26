@@ -36,14 +36,14 @@ iOS 主题引入了开源玻璃拟态库 [Glasmio](https://github.com/NEORUAA/Gl
 ### 2.3 常用构建命令
 ```bash
 # 执行完整测试与设备预览包构建
-./gradlew :app:testDebugUnitTest :core:protocol:test :app:lintDebug :app:assembleDeviceTest
+./gradlew :app:testDebugUnitTest :core:protocol:test :core:wire:testDebugUnitTest :app:lintDebug :app:assembleDeviceTest
 ```
 > **Windows 环境提示**：若工作区路径包含非 ASCII 字符，CMake 可能报告路径异常。可运行 `scripts/build-windows.ps1`，脚本会自动创建临时盘符映射并执行编译。
 
 ---
 
-## 3. 设计规范细节
+## 3. 界面实现约定
 
-- **miuix 风格**：遵循 [Miuix UI 指南](MIUIX-UI-GUIDELINES.md)。采用响应式可折叠大标题、标准 Squircle 平滑圆角卡片，以及 HyperOS 原生风格的电量图标与模式切换器。
-- **iOS 风格**：采用 Glasmio 的毛玻璃背景渲染、动态卡片组与 SF Pro 字型排版，自适应滑条支持 0～100 连续拖动微调。
-- **控制指令安全**：两套主题复用同一套串行命令队列、即时视觉反馈与超时自动回退机制，确保在弱网或蓝牙干扰时不出现界面状态卡死。
+- miuix 设置页复用 Miuix 的 `Scaffold`、滚动标题栏、偏好控件和语义颜色，保留列表分组、窗口安全区和深色模式。两套风格使用各自的素材与渲染器。 [Mishka UI 参考](https://github.com/YuKongA/Mishka/blob/bbd7960527d38c50b330a5e72ff93b605d1df644/docs/ui-guidelines.md)
+- iOS 设置页使用 Glasmio、SF Pro 字体及该风格的聆听模式资源。
+- 路由、能力筛选和设置项在 `SettingsCatalog` 维护。界面从共享设备状态读取回读值，经现有设置入口提交，通过待确认状态和超时恢复反映写入结果。耳机侧佩戴配置与 Android 端入耳联动有各自的开关。

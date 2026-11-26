@@ -201,8 +201,7 @@ above. The historical slider attribution is retained for earlier versions.
 
 ## Miuix settings renderer
 
-The Miuix settings renderer follows Mishka's UI guidelines at commit
-`bbd7960527d38c50b330a5e72ff93b605d1df644`, adapted in
-`docs/MIUIX-UI-GUIDELINES.md`. Its native headphone artwork and battery-symbol font
+The Miuix settings renderer follows [Mishka's UI guidelines](https://github.com/YuKongA/Mishka/blob/bbd7960527d38c50b330a5e72ff93b605d1df644/docs/ui-guidelines.md), adapted in
+`docs/UI-STYLES.md`. Its native headphone artwork and battery-symbol font
 subset retain the OEM owners' rights; see `docs/ARTWORK-SOURCES.md` for provenance.
 These resources do not replace the iOS theme's assets.
