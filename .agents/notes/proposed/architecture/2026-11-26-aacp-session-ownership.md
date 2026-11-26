@@ -18,6 +18,6 @@ App 当前持有 AACP 套接字，小米原生 `AirCoreManager` 在支持的型�
 
 ## Acceptance criteria
 
-- AirPods 5 与 AirPods Pro 3 在目标 ROM 上均能证明所选路径具备设置确认、入耳、对话和姿态能力，且无需 App 进程持有连接。
+- AirPods 5 与 AirPods Pro 3 在目标 ROM 上，按[迁移范围](../../../../docs/roadmap/aacp-host-migration.md#迁移范围)证明所选路径覆盖各自当前支持的命令、回读和事件。App 进程无需持有连接。
 - 能观察 ROM 已连接、掉线重建、宿主重启和热重载时的会话次序。旧所有者确认释放后，新所有者才连接。
 - 若 ROM 升级改变建连、释放或事件暴露路径，或新增型号缺少对应能力证据，重新评估这项选择。在结论明确前使用已验证的运行方式。
