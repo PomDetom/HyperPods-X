@@ -4,6 +4,7 @@
 | --- | --- |
 | [当前架构](ARCHITECTURE.md) | App、Android 蓝牙栈、小米蓝牙扩展和系统界面的职责与链路。 |
 | [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) | 阶段目标、所有权切换和真机验收。 |
+| [AACP 完整迁移清单](roadmap/aacp-migration-inventory.md) | 会话、设置、事件、后台功能与系统入口的逐项验收。 |
 | [专项开发流程](engineering/development-workflow.md) | 功能分析、选型、确认范围和验证入口。 |
 | [Agent Notes](../.agents/notes/README.md) | 长期决定的理由、备选方案和复审条件。 |
 
