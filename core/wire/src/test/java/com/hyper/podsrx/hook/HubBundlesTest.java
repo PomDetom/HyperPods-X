@@ -210,6 +210,31 @@ public class HubBundlesTest {
         assertFalse(read.sameContent(changedPendingVal));
     }
 
+    @Test public void earDetectionStateAndRequestSurviveTheTrip() {
+        Bundle req = parcel(HubBundles.earAutomationRequest(true));
+        assertTrue(req.getBoolean("enabled"));
+
+        HubBundles.Control connected = new HubBundles.Control(true, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x0d, new int[] {2}), false, 0L, true, false, false, false, 1);
+        HubBundles.State state = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 6L, null, new int[0], Map.of(), -1,
+            0, 1, HubBundles.EAR_STATUS_READY, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        HubBundles.State read = HubBundles.State.from(parcel(state.toBundle()));
+        assertEquals(0, read.wearPrimary);
+        assertEquals(1, read.wearSecondary);
+        assertEquals(HubBundles.EAR_STATUS_READY, read.earDetectionStatus);
+
+        HubBundles.State changedStatus = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 6L, null, new int[0], Map.of(), -1,
+            0, 1, HubBundles.EAR_STATUS_WRONG_ROUTE, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(read.sameContent(changedStatus));
+
+        HubBundles.State changedWear = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 6L, null, new int[0], Map.of(), -1,
+            0, 0, HubBundles.EAR_STATUS_READY, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(read.sameContent(changedWear));
+    }
+
     @Test public void helloCarriesTheCallbackBinder() {
         Binder callback = new Binder();
         HubBundles.Hello read = HubBundles.Hello.from(parcel(

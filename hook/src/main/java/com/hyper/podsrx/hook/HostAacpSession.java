@@ -56,9 +56,10 @@ final class HostAacpSession {
         void onConnected(long generation, boolean audioRoute, boolean wasReadback);
         void onSnapshot(long generation, boolean connected, String model, String name, String firmware,
             Map<Integer, int[]> controls, int[] equalizer, int[] pending, Map<Integer, Integer> pendingValues,
-            int adaptiveTarget, long refreshUntil, int wearCount, boolean audioRoute);
+            int adaptiveTarget, long refreshUntil, int wearPrimary, int wearSecondary, int wearCount, boolean audioRoute);
         void onBatteries(long generation, List<Battery> values);
         void onKeys(long generation, String address, Map<Integer, byte[]> keys);
+        void onWearing(long generation, String address, Event.Wearing wearing);
         void onCommandResult(HubBundles.CommandResult result);
         void onDisconnected(long generation);
         void onBondLost(long generation, String address);
@@ -153,6 +154,8 @@ final class HostAacpSession {
     private final Map<Integer, int[]> lastControls = new LinkedHashMap<>();
     private int[] lastEqualizer;
     private int adaptiveTarget = -1;
+    private int lastWearPrimary = -1;
+    private int lastWearSecondary = -1;
     private int lastWearCount = -1;
     private boolean lastAudioRoute;
     private long controlRefreshUntil;
@@ -335,6 +338,8 @@ final class HostAacpSession {
             lastControls.clear();
             lastEqualizer = null;
             adaptiveTarget = -1;
+            lastWearPrimary = -1;
+            lastWearSecondary = -1;
             lastWearCount = -1;
             sessionModel = "";
             sessionName = "";
@@ -834,8 +839,11 @@ final class HostAacpSession {
                         listener.onBatteries(gen, bats.getValues());
                     } else if (event instanceof Event.Wearing wear) {
                         synchronized (stateLock) {
+                            lastWearPrimary = wear.getPrimary().getWire();
+                            lastWearSecondary = wear.getSecondary().getWire();
                             lastWearCount = wear.getInEarCount();
                         }
+                        listener.onWearing(gen, target, wear);
                         emitSnapshot(gen);
                     } else if (event instanceof Event.Keys keys) {
                         listener.onKeys(gen, target, keys.getValues());
@@ -883,6 +891,8 @@ final class HostAacpSession {
                         controlRefreshUntil = 0L;
                         lastControls.clear();
                         lastEqualizer = null;
+                        lastWearPrimary = -1;
+                        lastWearSecondary = -1;
                         lastWearCount = -1;
                         pendingIds.clear();
                         pendingValues.clear();
@@ -910,6 +920,8 @@ final class HostAacpSession {
         Map<Integer, Integer> pendingValuesCopy;
         int adaptiveCopy;
         long refreshUntil;
+        int wearPrimary;
+        int wearSecondary;
         int wear;
         boolean audioRoute;
         synchronized (stateLock) {
@@ -923,11 +935,13 @@ final class HostAacpSession {
             pendingValuesCopy = new LinkedHashMap<>(pendingValues);
             adaptiveCopy = adaptiveTarget;
             refreshUntil = controlRefreshUntil;
+            wearPrimary = lastWearPrimary;
+            wearSecondary = lastWearSecondary;
             wear = lastWearCount;
             audioRoute = lastAudioRoute;
         }
         listener.onSnapshot(gen, conn, model, name, firmware, controlsCopy, eqCopy,
-            pendingCopy, pendingValuesCopy, adaptiveCopy, refreshUntil, wear, audioRoute);
+            pendingCopy, pendingValuesCopy, adaptiveCopy, refreshUntil, wearPrimary, wearSecondary, wear, audioRoute);
     }
 
     private int[] toPendingArray() {

@@ -384,6 +384,16 @@ public final class HubBundles {
 
     public static final int LID_UNKNOWN = -1, LID_CLOSED = 0, LID_OPEN = 1;
     public static final int SCAN_OFF = 0, SCAN_LIVE = 1, SCAN_IDLE = 2;
+    public static final int EAR_STATUS_DISABLED = 0, EAR_STATUS_WAITING_CONNECTION = 1,
+        EAR_STATUS_WAITING_WEARING = 2, EAR_STATUS_IN_CALL = 3, EAR_STATUS_WRONG_ROUTE = 4,
+        EAR_STATUS_READY = 5;
+
+    /** SET_EAR_AUTOMATION, syncing the automatic ear detection preference to the host. */
+    public static Bundle earAutomationRequest(boolean enabled) {
+        Bundle out = new Bundle();
+        out.putBoolean("enabled", enabled);
+        return out;
+    }
 
     /**
      * The hub's one live state: ON_STATE, GET_STATE and the provider snapshot. Built once per change
@@ -412,6 +422,10 @@ public final class HubBundles {
         public final Map<Integer, Integer> pendingValues;
         /** Active adaptive strength write target (0..100), or -1 when inactive. */
         public final int adaptiveTarget;
+        /** Wire values (0..3) of primary/secondary earbud wearing, or -1 when unreported. */
+        public final int wearPrimary, wearSecondary;
+        /** Host-evaluated ear detection status ({@code EAR_STATUS_*}). */
+        public final int earDetectionStatus;
         /** The hub owns the bound headset's popup in place of the ROM's. */
         public final boolean replaceSystemPopup;
         public final int scanMode;
@@ -455,6 +469,17 @@ public final class HubBundles {
                 int[] pending, Map<Integer, Integer> pendingValues, int adaptiveTarget,
                 boolean replaceSystemPopup, int scanMode,
                 int broadcasts, int trusted, int candidates, int matches, long started) {
+            this(address, readings, lid, product, model, control, appAlive, hostOwned, sessionGeneration,
+                equalizer, pending, pendingValues, adaptiveTarget, -1, -1, EAR_STATUS_WAITING_CONNECTION,
+                replaceSystemPopup, scanMode, broadcasts, trusted, candidates, matches, started);
+        }
+
+        public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
+                Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
+                int[] pending, Map<Integer, Integer> pendingValues, int adaptiveTarget,
+                int wearPrimary, int wearSecondary, int earDetectionStatus,
+                boolean replaceSystemPopup, int scanMode,
+                int broadcasts, int trusted, int candidates, int matches, long started) {
             this.address = address == null ? "" : address;
             this.readings = Collections.unmodifiableMap(new LinkedHashMap<>(readings));
             this.lid = lid;
@@ -470,6 +495,10 @@ public final class HubBundles {
                 ? Collections.emptyMap()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(pendingValues));
             this.adaptiveTarget = adaptiveTarget >= 0 && adaptiveTarget <= 100 ? adaptiveTarget : -1;
+            this.wearPrimary = wearPrimary >= 0 && wearPrimary <= 3 ? wearPrimary : -1;
+            this.wearSecondary = wearSecondary >= 0 && wearSecondary <= 3 ? wearSecondary : -1;
+            this.earDetectionStatus = earDetectionStatus >= EAR_STATUS_DISABLED && earDetectionStatus <= EAR_STATUS_READY
+                ? earDetectionStatus : EAR_STATUS_WAITING_CONNECTION;
             this.replaceSystemPopup = replaceSystemPopup;
             this.scanMode = scanMode;
             this.broadcasts = broadcasts;
@@ -481,7 +510,7 @@ public final class HubBundles {
 
         public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1, "",
             Control.DISCONNECTED, false, false, 0L, null, new int[0], Collections.emptyMap(), -1,
-            false, SCAN_OFF, 0, 0, 0, 0, 0);
+            -1, -1, EAR_STATUS_WAITING_CONNECTION, false, SCAN_OFF, 0, 0, 0, 0, 0);
 
         /** Equal but for reading refresh times, which consumers need not hear about. */
         public boolean sameContent(State other) {
@@ -491,6 +520,8 @@ public final class HubBundles {
                 && sessionGeneration == other.sessionGeneration && Arrays.equals(equalizer, other.equalizer)
                 && Arrays.equals(pending, other.pending) && pendingValues.equals(other.pendingValues)
                 && adaptiveTarget == other.adaptiveTarget
+                && wearPrimary == other.wearPrimary && wearSecondary == other.wearSecondary
+                && earDetectionStatus == other.earDetectionStatus
                 && replaceSystemPopup == other.replaceSystemPopup
                 && scanMode == other.scanMode && started == other.started && control.sameContent(other.control)
                 && BatteryLedgerKt.content(readings).equals(BatteryLedgerKt.content(other.readings));
@@ -523,6 +554,9 @@ public final class HubBundles {
                 out.putBundle("pendingValues", pv);
             }
             out.putInt("adaptiveTarget", adaptiveTarget);
+            out.putInt("wearPrimary", wearPrimary);
+            out.putInt("wearSecondary", wearSecondary);
+            out.putInt("earDetectionStatus", earDetectionStatus);
             out.putBoolean("replaceSystemPopup", replaceSystemPopup);
             out.putInt("scanMode", scanMode);
             out.putInt("broadcasts", broadcasts);
@@ -550,6 +584,8 @@ public final class HubBundles {
                 in.getInt("lid", LID_UNKNOWN), in.getInt("product", -1), in.getString("model", control.model),
                 control, in.getBoolean("appAlive"), in.getBoolean("hostOwned"), in.getLong("sessionGeneration"),
                 eq, pend == null ? new int[0] : pend, pendingValues, in.getInt("adaptiveTarget", -1),
+                in.getInt("wearPrimary", -1), in.getInt("wearSecondary", -1),
+                in.getInt("earDetectionStatus", EAR_STATUS_WAITING_CONNECTION),
                 in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
                 in.getInt("broadcasts"), in.getInt("trusted"), in.getInt("candidates"), in.getInt("matches"),
                 in.getLong("started"));

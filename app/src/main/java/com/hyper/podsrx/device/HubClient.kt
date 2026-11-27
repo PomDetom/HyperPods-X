@@ -134,6 +134,25 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
         }
     }
 
+    fun setEarAutomation(enabled: Boolean) {
+        scope.launch {
+            val binder = hub ?: return@launch
+            val (status, reply) = runCatching {
+                transact(binder, HubWire.SET_EAR_AUTOMATION, HubBundles.earAutomationRequest(enabled))
+            }.getOrElse {
+                if (hub === binder) { drop(); connect() }
+                return@launch
+            }
+            if (status == HubWire.OK) {
+                DeviceRepository.hub(HubBundles.State.from(reply))
+            } else if (reply.getBoolean("retired") || status == HubWire.DENIED) {
+                if (hub === binder) { drop(); connect() }
+            } else {
+                DeviceRepository.log(strings(R.string.hub_request_failed, HubWire.SET_EAR_AUTOMATION, reply.getString("status") ?: status))
+            }
+        }
+    }
+
     fun submitControl(id: Int, values: List<Int>) {
         scope.launch {
             val binder = hub
@@ -248,6 +267,7 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
         DeviceRepository.log(strings(R.string.bluetooth_hub_connected))
         sendKeys()
         if (DeviceRepository.state.value.hostAacpEnabled) {
+            setEarAutomation(DeviceRepository.state.value.earAutomation)
             setHostMode(true)
         } else {
             pushControl()

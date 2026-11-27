@@ -32,6 +32,7 @@ class EarDetectionController(context: Context) {
     private val policy = EarPlaybackPolicy()
     private var latest: Event.Wearing? = null
     private var address = ""
+    private var suspendedByHost = false
     private var closed = false
     private var playbackRegistered = false
     private var devicesRegistered = false
@@ -53,7 +54,7 @@ class EarDetectionController(context: Context) {
     }
 
     fun wearing(event: Event.Wearing, deviceAddress: String) = onMain {
-        if (deviceAddress != DeviceRepository.state.value.address || !DeviceRepository.state.value.connected) return@onMain
+        if (suspendedByHost || deviceAddress != DeviceRepository.state.value.address || !DeviceRepository.state.value.connected) return@onMain
         if (address != deviceAddress) { policy.reset(); address = deviceAddress }
         if (latest != event) DeviceRepository.log(strings(R.string.wearing_status_log, event.primary.name, event.secondary.name))
         latest = event
@@ -65,7 +66,21 @@ class EarDetectionController(context: Context) {
         DeviceRepository.saveDiagnostics()
     }
 
+    fun setSuspendedByHost(suspended: Boolean) = onMain {
+        if (suspendedByHost == suspended) return@onMain
+        suspendedByHost = suspended
+        policy.reset()
+        handler.removeCallbacks(check)
+        if (suspended) {
+            latest = null
+            address = ""
+        } else {
+            checkPlayback()
+        }
+    }
+
     fun preferenceChanged() = onMain {
+        if (suspendedByHost) return@onMain
         policy.reset()
         handler.removeCallbacks(check)
         checkPlayback()
@@ -76,7 +91,9 @@ class EarDetectionController(context: Context) {
         latest = null
         address = ""
         handler.removeCallbacks(check)
-        DeviceRepository.update { it.copy(wearing = null, earDetectionStatus = text(R.string.waiting_control_connection)) }
+        if (!suspendedByHost) {
+            DeviceRepository.update { it.copy(wearing = null, earDetectionStatus = text(R.string.waiting_control_connection)) }
+        }
     }
 
     private fun eligible(): Boolean {
@@ -110,7 +127,7 @@ class EarDetectionController(context: Context) {
     }.getOrDefault(false)
 
     private fun checkPlayback() {
-        if (closed) return
+        if (closed || suspendedByHost) return
         val eligible = eligible()
         val action = if (policy.inEarCount == null && latest != null) {
             policy.wearing(latest!!.inEarCount, audio.isMusicActive, eligible, SystemClock.elapsedRealtime())

@@ -4,6 +4,21 @@
 
 ---
 
+## AACP 宿主迁移第六阶段：自动入耳检测（2026-11-27）
+
+按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第六阶段在 `com.xiaomi.bluetooth` 宿主接管自动入耳检测，在 App 进程停止时执行摘耳暂停与戴回续播。
+
+- **实现范围**：
+  - [HubWire](../core/wire/src/main/java/com/hyper/podsrx/hook/HubWire.java) 升级至 `VERSION = 5` 并新增 `SET_EAR_AUTOMATION = 11`；[HubBundles](../core/wire/src/main/java/com/hyper/podsrx/hook/HubBundles.java) 扩展 `State.wearPrimary`、`State.wearSecondary`、`State.earDetectionStatus`、`EAR_STATUS_*` 与 `earAutomationRequest()`，补齐 [HubBundlesTest](../core/wire/src/test/java/com/hyper/podsrx/hook/HubBundlesTest.java) 单测。
+  - 新增 [HostEarDetection](../hook/src/main/java/com/hyper/podsrx/hook/HostEarDetection.java) 复用 [EarPlaybackPolicy](../core/protocol/src/main/kotlin/com/hyper/podsrx/protocol/EarPlaybackPolicy.kt)，于主 Looper 串行处理佩戴报告、播放状态、通话模式与媒体输出路由校验，并派发 `MEDIA_PAUSE` / `MEDIA_PLAY` 媒体按键；[HostAacpSession](../hook/src/main/java/com/hyper/podsrx/hook/HostAacpSession.java) 与 [HubHost](../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java) 恢复 `ear_automation` 偏好、响应 `SET_EAR_AUTOMATION` 同步，并在断连、切出宿主模式或解绑时清理暂停归属。
+  - [HubClient](../app/src/main/java/com/hyper/podsrx/device/HubClient.kt)、[PodsService](../app/src/main/java/com/hyper/podsrx/device/PodsService.kt)、[EarDetectionController](../app/src/main/java/com/hyper/podsrx/device/EarDetectionController.kt) 与 [DeviceRepository](../app/src/main/java/com/hyper/podsrx/device/DeviceRepository.kt) 在宿主模式下挂起 App 侧入耳执行器并同步显示宿主佩戴与检测状态。
+- **构建与单测门禁**：`core:protocol:test`（135 项）、`core:wire:testDebugUnitTest`（17 项）、`app:testDebugUnitTest`（111 项）、`:hook:compileDebugJavaWithJavac` 与 `:app:assembleDeviceTest` 全部通过。
+- **真机验收（Xiaomi 17 Pro `OS4.0.6.0.XBLCNXM` / AirPods 5 `A3441`，脱敏地址 `XX:XX:XX:XX:3F:48`，固件 `90.3431000025000000.7362`，`com.xiaomi.bluetooth` PID `23886`）**：
+  - **无 App 进程摘耳暂停与戴回续播**：`pidof com.hyper.podsrx` 为空时，媒体播放中摘耳上报 `Host ear wearing: primary=OUT_OF_EAR secondary=IN_EAR` 后 `3 ms` 内触发 `Host ear detection dispatched MEDIA_PAUSE`；重新戴回（`primary=IN_EAR secondary=IN_EAR`）后 `5 ms` 内触发 `Host ear detection dispatched MEDIA_PLAY`。
+  - **手动暂停保护**：手动暂停后多次单耳摘戴与双耳戴回均正常记录 `Host ear wearing` 状态迁移，未误触发 `MEDIA_PLAY`。
+
+---
+
 ## AACP 宿主迁移第五阶段：自适应强度、EQ 和其余耳机设置（2026-11-27）
 
 按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第五阶段实现自适应降噪强度（`0x2E`）、独立 EQ（`0x63`）与其余耳机设置写入及回读链路，并在切回自适应模式时保留用户上次强度调整。

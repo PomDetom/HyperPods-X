@@ -250,11 +250,23 @@ object DeviceRepository {
                 val refreshing = !c.connected && c.refreshUntil > android.os.SystemClock.elapsedRealtime()
                 val keepState = c.connected || refreshing
                 val hostControls = c.controls.mapValues { (_, arr) -> arr.toList() }
-                val wear = when (c.wearCount) {
+                val primaryWear = WearState.fromWire(h.wearPrimary)
+                val secondaryWear = WearState.fromWire(h.wearSecondary)
+                val wear = if (primaryWear != null && secondaryWear != null) {
+                    Event.Wearing(primaryWear, secondaryWear)
+                } else when (c.wearCount) {
                     2 -> Event.Wearing(WearState.IN_EAR, WearState.IN_EAR)
                     1 -> Event.Wearing(WearState.IN_EAR, WearState.OUT_OF_EAR)
                     0 -> Event.Wearing(WearState.OUT_OF_EAR, WearState.OUT_OF_EAR)
                     else -> null
+                }
+                val hostEarStatus = when (h.earDetectionStatus) {
+                    HubBundles.EAR_STATUS_DISABLED -> text(R.string.ear_detection_disabled)
+                    HubBundles.EAR_STATUS_WAITING_WEARING -> text(R.string.waiting_wearing_report)
+                    HubBundles.EAR_STATUS_IN_CALL -> text(R.string.no_media_control_during_calls)
+                    HubBundles.EAR_STATUS_WRONG_ROUTE -> text(R.string.switch_media_to_airpods)
+                    HubBundles.EAR_STATUS_READY -> text(R.string.ear_detection_ready)
+                    else -> text(R.string.waiting_control_connection)
                 }
                 base.copy(
                     connected = c.connected,
@@ -267,6 +279,7 @@ object DeviceRepository {
                     adaptiveTarget = if (c.connected && h.adaptiveTarget in 0..100) h.adaptiveTarget else null,
                     controlRefreshUntil = if (keepState) c.refreshUntil else 0L,
                     wearing = if (c.connected) wear else null,
+                    earDetectionStatus = hostEarStatus,
                     status = when {
                         c.connected -> text(R.string.earbud_control_connected)
                         refreshing -> text(R.string.reading_settings)
@@ -275,7 +288,8 @@ object DeviceRepository {
                 )
             } else if (!h.hostOwned && s.hub?.hostOwned == true) {
                 base.copy(connected = false, controls = emptyMap(), equalizer = null, pending = emptySet(),
-                    adaptiveTarget = null, controlRefreshUntil = 0L, wearing = null)
+                    adaptiveTarget = null, controlRefreshUntil = 0L, wearing = null,
+                    earDetectionStatus = text(R.string.waiting_control_connection))
             } else {
                 base
             }
