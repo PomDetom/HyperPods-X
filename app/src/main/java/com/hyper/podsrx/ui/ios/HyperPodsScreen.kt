@@ -40,6 +40,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavEntry
+import androidx.navigation3.runtime.rememberDecoratedNavEntries
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.scene.SinglePaneSceneStrategy
+import androidx.navigation3.scene.rememberNavigationEventState
+import androidx.navigation3.scene.rememberSceneState
 import com.hyper.podsrx.R
 import com.hyper.podsrx.device.*
 import com.hyper.podsrx.hook.HubWire
@@ -178,7 +183,7 @@ internal fun IosSettingsScreen(
         else if (!savingName) leavePage()
     }
     val finishName: () -> Unit = { saveName(false) }
-    BackHandler(enabled = backStack.size == 1) { back() }
+    BackHandler(enabled = true, onBack = back)
     ListeningIntentHost(state) {
         GlasmioAppTheme {
             val background = GlasmioTheme.colors.groupedBackground
@@ -212,11 +217,9 @@ internal fun IosSettingsScreen(
                                     },
                                 ) { headerPadding ->
                                     CompositionLocalProvider(LocalSettingsBodyPadding provides headerPadding) {
-                                        GlasmioNavDisplay(
-                                            motion = headerMotion,
+                                        val entries = rememberDecoratedNavEntries(
                                             backStack = backStack,
-                                            modifier = Modifier.fillMaxSize(),
-                                            onBack = back,
+                                            entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator()),
                                             entryProvider = { entryKey ->
                                                 NavEntry(key = entryKey, contentKey = entryKey) {
                                                     val entryDisplayState = latestDisplayState.value
@@ -326,6 +329,16 @@ internal fun IosSettingsScreen(
                                                     }
                                                 }
                                             },
+                                        )
+                                        val sceneState = rememberSceneState(entries, listOf(SinglePaneSceneStrategy()), emptyList(), null, back)
+                                        val navigationEventState = rememberNavigationEventState(sceneState)
+                                        GlasmioNavDisplay(
+                                            sceneState = sceneState,
+                                            motion = headerMotion,
+                                            navigationEventState = navigationEventState,
+                                            modifier = Modifier.fillMaxSize(),
+                                            swipeBackEnabled = false,
+                                            onBack = back,
                                         )
                                     }
                                 }

@@ -33,6 +33,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavEntry
+import androidx.navigation3.runtime.rememberDecoratedNavEntries
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.scene.SinglePaneSceneStrategy
+import androidx.navigation3.scene.rememberNavigationEventState
+import androidx.navigation3.scene.rememberSceneState
 import androidx.navigation3.ui.NavDisplay
 import com.hyper.podsrx.R
 import com.hyper.podsrx.device.*
@@ -148,14 +153,13 @@ internal fun MiuixSettingsScreen(
         else if (!savingName) leavePage()
     }
     val finishName: () -> Unit = { saveName(false) }
-    BackHandler(enabled = backStack.size == 1, onBack = back)
+    BackHandler(enabled = true, onBack = back)
     val theme = remember { ThemeController(ColorSchemeMode.System) }
     MiuixTheme(controller = theme) {
         MiuixListeningIntentHost(displayState) {
-            NavDisplay(
+            val entries = rememberDecoratedNavEntries(
                 backStack = backStack,
-                modifier = Modifier.fillMaxSize(),
-                onBack = back,
+                entryDecorators = listOf(rememberSaveableStateHolderNavEntryDecorator()),
                 entryProvider = { page ->
                     NavEntry(key = page, contentKey = page) {
                         val entryState = currentDisplayState.value
@@ -194,6 +198,13 @@ internal fun MiuixSettingsScreen(
                         }
                     }
                 },
+            )
+            val sceneState = rememberSceneState(entries, listOf(SinglePaneSceneStrategy()), emptyList(), null, back)
+            val navigationEventState = rememberNavigationEventState(sceneState)
+            NavDisplay(
+                sceneState = sceneState,
+                navigationEventState = navigationEventState,
+                modifier = Modifier.fillMaxSize(),
             )
         }
         WindowDialog(show = actionError != null, title = "未能完成操作", summary = actionError,
