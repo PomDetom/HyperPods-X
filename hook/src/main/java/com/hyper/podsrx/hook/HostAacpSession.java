@@ -62,6 +62,7 @@ final class HostAacpSession {
         void onWearing(long generation, String address, Event.Wearing wearing);
         void onConversation(long generation, String address, Event.Conversation conversation);
         void onAudioSource(long generation, int state);
+        void onMotionPacket(long generation, byte[] packet);
         void onCommandResult(HubBundles.CommandResult result);
         void onDisconnected(long generation);
         void onBondLost(long generation, String address);
@@ -296,6 +297,57 @@ final class HostAacpSession {
 
     long generation() {
         synchronized (lock) { return generation; }
+    }
+
+    boolean isSessionConnected() {
+        synchronized (stateLock) { return sessionConnected; }
+    }
+
+    String model() {
+        synchronized (stateLock) { return sessionModel; }
+    }
+
+    String firmware() {
+        synchronized (stateLock) { return sessionFirmware; }
+    }
+
+    Integer controlFirstValue(int id) {
+        synchronized (stateLock) {
+            int[] values = lastControls.get(id);
+            return values != null && values.length > 0 ? values[0] : null;
+        }
+    }
+
+    boolean writeRaw(long expectedGeneration, byte[] packet) {
+        if (packet == null) return false;
+        BluetoothSocket socket;
+        synchronized (lock) {
+            if (closed || !enabled || (expectedGeneration > 0L && expectedGeneration != generation)) return false;
+            socket = activeSocket;
+        }
+        if (socket == null) return false;
+        try {
+            synchronized (socket) {
+                OutputStream out = socket.getOutputStream();
+                out.write(packet);
+                out.flush();
+            }
+            return true;
+        } catch (IOException | RuntimeException error) {
+            DiagnosticLog.w(TAG, "Host AACP raw write failed: " + error.getMessage());
+            return false;
+        }
+    }
+
+    void requestReadbackRestart(long expectedGeneration) {
+        BluetoothSocket toClose;
+        synchronized (lock) {
+            if (closed || !enabled || (expectedGeneration > 0L && expectedGeneration != generation)) return;
+            toClose = activeSocket;
+            reconnectRequested = true;
+            lock.notifyAll();
+        }
+        closeQuietly(toClose);
     }
 
     void close() {
@@ -784,7 +836,10 @@ final class HostAacpSession {
                 receivedAny.set(true);
                 byte[] chunk = Arrays.copyOf(buffer, count);
                 for (byte[] packet : framer.feed(chunk)) {
-                    if (packet.length >= 6 && (packet[4] & 0xff) == 0x17) continue;
+                    if (packet.length >= 6 && (packet[4] & 0xff) == 0x17) {
+                        listener.onMotionPacket(gen, packet);
+                        continue;
+                    }
                     Event event = Aacp.INSTANCE.decode(packet);
                     if (event == null) continue;
                     if (event instanceof Event.Information info) {

@@ -4,6 +4,22 @@
 
 ---
 
+## AACP 宿主迁移第九阶段：动态头追、校准、回中与融合设备中心三档空间音频（2026-11-27）
+
+| 项目 | 详情 |
+| --- | --- |
+| 分支 | `dev/aacp-host-migration` |
+| 构建号 | `versionCode=59` (`deviceTest`, 更新时间 `2026-11-27 18:03:02`) |
+| 门禁 | `:core:protocol:test` (135/135)、`:core:wire:testDebugUnitTest` (20/20)、`:app:testDebugUnitTest` (111/111)、`:hook:compileDebugJavaWithJavac`、`:app:assembleDeviceTest` 通过 |
+
+### 已实现与验证
+- **协议扩展 (`HubWire` v8)**：升级至 `VERSION = 8`，新增 `SPATIAL_ACTION = 13`，扩展 `HubBundles.Spatial` 状态字段并保持 `sameContent` 忽略 `packets`/`poses`/`rate` 高频计数，避免 50Hz 姿态流引发广播风暴。
+- **宿主头追、校准与清理运行时**：新增 `HostHeadTracking` 并打通 `HostAacpSession`（并行消费 `0x17` RTBuddy 姿态帧与 `0x4b` 对话感知）及 `SpatialHost` 进程内虚拟 HID 路径（`startTrackingLocal`/`submitPoseLocal`/`stopTrackingLocal`）；支持通过 `SPATIAL_ACTION_SYNC_CALIBRATION` 自动迁移 App 存量校准矩阵至宿主持久化存储 `hyperpods_spatial_calibration`。
+- **App 路由与状态投影**：`HubClient` 与 `PodsService` 将模式切换（关闭／固定／头部追踪）、三轴校准、取消校准及正视回中路由至宿主，试听保留在 App 内；`DeviceRepository` 将宿主状态与本地化提示（`SPATIAL_NOTICE_*`）同步投影至 UI。
+- **融合设备中心三档空间音频与排版调整**：`NativeControlPanelAdapter`、`NativeSpatialControlAdapter`、`NativeControlHost` 与 `HubReader` 协同启用卡片原生三档空间音频选卡（**关闭 - 沉浸声 - 头部追踪**）并调整至噪声控制区块上方，保留三档视觉顺序及原有点击逻辑，真机联调与切换均通过。
+
+---
+
 ## AACP 宿主迁移第八阶段：固定空间音频（2026-11-27）
 
 | 项目 | 详情 |

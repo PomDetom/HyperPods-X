@@ -276,6 +276,25 @@ object DeviceRepository {
                     else -> text(R.string.waiting_control_connection)
                 }
                 val hostSpatial = h.spatial
+                val spatialNotice = when (hostSpatial.noticeCode) {
+                    HubBundles.SPATIAL_NOTICE_CALIBRATE_FIRST -> text(R.string.calibrate_first)
+                    HubBundles.SPATIAL_NOTICE_CONNECT_AND_WEAR_BOTH -> text(R.string.connect_and_wear_both)
+                    HubBundles.SPATIAL_NOTICE_EARBUD_TIMEOUT -> text(R.string.earbud_response_timeout)
+                    HubBundles.SPATIAL_NOTICE_MOTION_UNAVAILABLE -> text(R.string.motion_unavailable)
+                    HubBundles.SPATIAL_NOTICE_CALIBRATION_SAVED -> text(R.string.calibration_saved)
+                    HubBundles.SPATIAL_NOTICE_CALIBRATION_CANCELLED -> text(R.string.calibration_cancelled)
+                    HubBundles.SPATIAL_NOTICE_CALIBRATION_INSUFFICIENT -> text(R.string.calibration_motion_insufficient)
+                    HubBundles.SPATIAL_NOTICE_CALIBRATION_INCONSISTENT -> text(R.string.calibration_inconsistent)
+                    HubBundles.SPATIAL_NOTICE_RECENTERED -> text(R.string.recentered)
+                    HubBundles.SPATIAL_NOTICE_TRACKING_STOPPED -> text(R.string.tracking_stopped_removed)
+                    HubBundles.SPATIAL_NOTICE_KEEP_CONNECTED -> text(R.string.keep_earbuds_connected)
+                    HubBundles.SPATIAL_NOTICE_SELECT_EARBUDS_END_CALL -> text(R.string.select_earbuds_and_end_call)
+                    HubBundles.SPATIAL_NOTICE_SYSTEM_SPATIAL_DISABLED -> text(R.string.system_spatial_disabled)
+                    HubBundles.SPATIAL_NOTICE_MOTION_INTERRUPTED -> text(R.string.motion_stream_interrupted)
+                    HubBundles.SPATIAL_NOTICE_ENABLE_FAILED -> hostSpatial.noticeDetail.takeIf { it.isNotBlank() }?.let(::text)
+                        ?: text(R.string.enable_failed_retry)
+                    else -> text("")
+                }
                 base.copy(
                     connected = c.connected,
                     model = h.model.ifBlank { c.model.ifBlank { s.model } },
@@ -300,11 +319,25 @@ object DeviceRepository {
                         desiredMode = hostSpatial.desiredMode,
                         nativeActive = hostSpatial.nativeActive,
                         status = hostSpatial.status,
+                        calibrated = hostSpatial.calibrated,
+                        calibrationMode = hostSpatial.calibrationMode,
+                        calibrationPreparing = hostSpatial.calibrationPreparing,
+                        calibrationStep = hostSpatial.calibrationStep,
+                        collecting = hostSpatial.collecting,
+                        motionActive = hostSpatial.motionActive,
+                        trackingRequested = hostSpatial.trackingRequested,
+                        trackingStarting = hostSpatial.trackingStarting,
+                        stopping = hostSpatial.stopping,
+                        packets = hostSpatial.packets,
+                        poses = hostSpatial.poses,
+                        rate = hostSpatial.rate,
+                        notice = spatialNotice,
                         modeChanging = hostSpatial.pending,
-                        requestedMode = if (hostSpatial.pending) s.spatial.requestedMode else null,
-                        trackingRequested = false,
-                        trackingStarting = false,
-                        stopping = false,
+                        requestedMode = when {
+                            hostSpatial.pending -> s.spatial.requestedMode
+                            hostSpatial.trackingStarting -> SpatialMode.HEAD_TRACKING
+                            else -> null
+                        },
                     ),
                     conversation = s.conversation.copy(
                         description = convDescription,

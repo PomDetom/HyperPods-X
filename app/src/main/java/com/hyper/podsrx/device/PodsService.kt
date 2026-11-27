@@ -50,10 +50,34 @@ class PodsService: Service() {
         fun spatialRefresh(){if(!DeviceRepository.state.value.hostAacpEnabled)instance?.spatial?.refreshNow()}
         fun refreshHubDiagnostics(){instance?.hubClient?.refreshDiagnostics()}
         suspend fun setAlias(address: String, name: String): Boolean = instance?.hubClient?.setAlias(address, name) ?: false
-        fun spatialBeginCalibration(){instance?.spatial?.beginCalibration()}
-        fun spatialCancelCalibration(){instance?.spatial?.cancelCalibration()}
-        fun spatialCalibrate(){instance?.spatial?.calibrate()}
-        fun spatialRecenter(){instance?.spatial?.recenter()}
+        fun spatialBeginCalibration(){
+            if (DeviceRepository.state.value.hostAacpEnabled) {
+                instance?.hubClient?.spatialAction(HubBundles.SPATIAL_ACTION_BEGIN_CALIBRATION)
+                return
+            }
+            instance?.spatial?.beginCalibration()
+        }
+        fun spatialCancelCalibration(){
+            if (DeviceRepository.state.value.hostAacpEnabled) {
+                instance?.hubClient?.spatialAction(HubBundles.SPATIAL_ACTION_CANCEL_CALIBRATION)
+                return
+            }
+            instance?.spatial?.cancelCalibration()
+        }
+        fun spatialCalibrate(){
+            if (DeviceRepository.state.value.hostAacpEnabled) {
+                instance?.hubClient?.spatialAction(HubBundles.SPATIAL_ACTION_CALIBRATE_STEP)
+                return
+            }
+            instance?.spatial?.calibrate()
+        }
+        fun spatialRecenter(){
+            if (DeviceRepository.state.value.hostAacpEnabled) {
+                instance?.hubClient?.spatialAction(HubBundles.SPATIAL_ACTION_RECENTER)
+                return
+            }
+            instance?.spatial?.recenter()
+        }
         fun spatialMode(mode:SpatialMode){
             val service=instance
             if(service==null){
@@ -61,13 +85,12 @@ class PodsService: Service() {
                 return
             }
             if(DeviceRepository.state.value.hostAacpEnabled){
-                when(mode){
-                    SpatialMode.OFF -> service.hubClient.setSpatialFixed(false)
-                    SpatialMode.FIXED -> service.hubClient.setSpatialFixed(true)
-                    SpatialMode.HEAD_TRACKING -> DeviceRepository.update {
-                        it.copy(spatial=it.spatial.copy(notice=text(R.string.setting_not_writable)))
-                    }
+                val action = when(mode){
+                    SpatialMode.OFF -> HubBundles.SPATIAL_ACTION_OFF
+                    SpatialMode.FIXED -> HubBundles.SPATIAL_ACTION_FIXED
+                    SpatialMode.HEAD_TRACKING -> HubBundles.SPATIAL_ACTION_HEAD_TRACKING
                 }
+                service.hubClient.spatialAction(action)
                 return
             }
             service.spatial.selectMode(mode)
@@ -239,6 +262,16 @@ class PodsService: Service() {
             DeviceRepository.state.map{it.batteries.content()}.distinctUntilChanged().collect {
                 getSystemService(NotificationManager::class.java).notify(10,notification(DeviceRepository.batterySummary()))
             }
+        }
+        scope.launch {
+            DeviceRepository.state
+                .map { Triple(it.address, it.model, it.firmware) to it.hostAacpEnabled }
+                .distinctUntilChanged()
+                .collect { (device, hostOwned) ->
+                    if (hostOwned && device.first.isNotBlank() && device.second.isNotBlank() && device.third.isNotBlank()) {
+                        hubClient.syncStoredSpatialCalibration(device.first, device.second, device.third)
+                    }
+                }
         }
     }
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int)=START_STICKY

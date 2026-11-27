@@ -22,9 +22,13 @@ class NativeControlReceiver : BroadcastReceiver() {
                 DeviceRepository.log("Native panel ANC request: $value")
                 PodsService.setControl(0x0d, value)
             }
-            "spatial" -> if (value in 0..1 && !state.spatial.modeChanging) {
+            "spatial" -> if (value in 0..2 && !state.spatial.modeChanging) {
                 DeviceRepository.log("Native panel spatial request: $value")
-                PodsService.spatialMode(if (value == 0) SpatialMode.OFF else SpatialMode.FIXED)
+                PodsService.spatialMode(when (value) {
+                    0 -> SpatialMode.OFF
+                    1 -> SpatialMode.FIXED
+                    else -> SpatialMode.HEAD_TRACKING
+                })
             }
         }
     }

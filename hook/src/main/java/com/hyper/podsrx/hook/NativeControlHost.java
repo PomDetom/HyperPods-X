@@ -183,9 +183,10 @@ final class NativeControlHost {
         }
         if ("send_command".equals(action) && "hyperpods_spatial".equals(key)) {
             String value = request.getString("extra_value", "");
-            boolean accepted = ("00".equals(value) || "01".equals(value)) &&
+            int mode = "02".equals(value) ? 2 : "01".equals(value) ? 1 : "00".equals(value) ? 0 : -1;
+            boolean accepted = mode >= 0 &&
                 preferences.getBoolean("panel_spatial_available", false) &&
-                !preferences.getBoolean("panel_spatial_pending", false) && send("spatial", "01".equals(value) ? 1 : 0);
+                !preferences.getBoolean("panel_spatial_pending", false) && send("spatial", mode);
             result.putInt("extra_command_state", accepted ? 1 : 0);
             return result;
         }
@@ -202,7 +203,11 @@ final class NativeControlHost {
 
     private String read(String key) {
         if ("type".equals(key)) return TEMPLATE;
-        if ("hyperpods_spatial".equals(key)) return preferences.getBoolean("panel_spatial_enabled", false) ? "01" : "00";
+        if ("hyperpods_spatial".equals(key)) {
+            int mode = preferences.getInt("panel_spatial_mode",
+                preferences.getBoolean("panel_spatial_enabled", false) ? 1 : 0);
+            return mode == 2 ? "02" : mode == 1 ? "01" : "00";
+        }
         if ("air_anc".equals(key)) {
             int value = preferences.getInt("panel_anc", 0);
             return value >= 1 && value <= 4 ? String.format(Locale.ROOT, "%02X", value) : "";
@@ -236,7 +241,7 @@ final class NativeControlHost {
         }
         if ("spatial".equals(command) && hub != null && hub.isHostOwned()) {
             if (!livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false)) return false;
-            boolean accepted = hub.submitPanelSpatial(registeredAddress, value == 1);
+            boolean accepted = hub.submitPanelSpatialMode(registeredAddress, value);
             if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel spatial request to host: " + value);
             return accepted;
         }

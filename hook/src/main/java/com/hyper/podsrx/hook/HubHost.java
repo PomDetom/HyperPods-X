@@ -74,6 +74,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private final HostAacpSession hostSession;
     private final HostEarDetection earDetection;
     private final HostConversation hostConversation;
+    private final HostHeadTracking hostHeadTracking;
     private final java.util.concurrent.ExecutorService spatialWorker =
         java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "HyperPods-SpatialRefresh"));
     private final long started = SystemClock.elapsedRealtime();
@@ -176,6 +177,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         host.sessionGeneration = host.hostSession.configure(host.hostOwned, host.address);
         host.earDetection.configure(host.hostOwned, host.earAutomation, host.address);
         host.hostConversation.configure(host.hostOwned, host.address);
+        host.hostHeadTracking.configure(host.hostOwned, host.address, host.confirmedModel, "", false, host.sessionGeneration);
         if (host.hostOwned) host.requestSpatialRefresh();
         host.sight();
         host.publish();
@@ -238,6 +240,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             @Override public void onAudioSource(long generation, int source) {
                 HubHost.this.onHostAudioSource(generation, source);
             }
+            @Override public void onMotionPacket(long generation, byte[] packet) {
+                HubHost.this.onHostMotionPacket(generation, packet);
+            }
             @Override public void onCommandResult(HubBundles.CommandResult result) {
                 HubHost.this.onHostCommandResult(result);
             }
@@ -248,6 +253,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 HubHost.this.onHostBondLost(generation, devAddress);
             }
         });
+        hostHeadTracking = new HostHeadTracking(context, hostSession, this::onHostMotionStateChanged);
         attachInterface(null, HubWire.DESCRIPTOR);
     }
 
@@ -283,8 +289,22 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             || result.status == HubBundles.CommandResult.UNCHANGED;
     }
 
-    boolean submitPanelSpatial(String targetAddress, boolean enabled) {
-        return applySpatialFixed(targetAddress, enabled, null);
+    boolean submitPanelSpatialMode(String targetAddress, int mode) {
+        if (mode == 0) return applySpatialFixed(targetAddress, false, null);
+        if (mode == 1) return applySpatialFixed(targetAddress, true, null);
+        if (mode != 2) return false;
+        synchronized (this) {
+            if (closed || !hostOwned || address.isEmpty() || spatialPending) return false;
+            if (targetAddress != null && !targetAddress.isEmpty() && !address.equalsIgnoreCase(targetAddress)) {
+                return false;
+            }
+        }
+        return hostHeadTracking.startTracking();
+    }
+
+    void onSpatialTrackerStopped() {
+        hostHeadTracking.onTrackerStopped();
+        requestSpatialRefresh();
     }
 
     void requestSpatialRefresh() {
@@ -302,6 +322,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private void runSpatialRefresh() {
         boolean changed = false;
         boolean urgent = false;
+        boolean compatibleLost = false;
         while (true) {
             String bound;
             boolean pendingNow;
@@ -314,6 +335,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             HubBundles.Spatial next = queryHostSpatial(bound, pendingNow);
             synchronized (this) {
                 if (closed) return;
+                if (hostOwned && next.bridge && !next.compatible) {
+                    compatibleLost = true;
+                }
                 if (!spatial.sameContent(next)) {
                     boolean prevAvail = spatial.bridge && spatial.capable && spatial.route;
                     boolean nextAvail = next.bridge && next.capable && next.route;
@@ -326,6 +350,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 if (!spatialRefreshQueued) break;
             }
         }
+        if (compatibleLost) hostHeadTracking.onCompatibleLost();
         if (urgent) publishImmediate();
         else if (changed) publish();
     }
@@ -362,6 +387,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             spatialPending = true;
             spatial = withPending(spatial, true);
         }
+        hostHeadTracking.stopIfActive(HubBundles.SPATIAL_NOTICE_NONE);
         try {
             SpatialHost sh = SpatialHost.current();
             if (sh == null) {
@@ -439,6 +465,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         unlinkCallback();
         earDetection.close();
         hostConversation.close();
+        hostHeadTracking.close();
         spatialWorker.shutdownNow();
         hostSession.close();
         scan.close();
@@ -690,7 +717,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 : (address.equalsIgnoreCase(preferences.getString("address", ""))
                     ? nonNull(preferences.getString("panel_model", "")) : "");
             HubBundles.Control publishedControl = control;
-            HubBundles.Spatial publishedSpatial = hostOwned ? withPending(spatial, spatialPending) : HubBundles.Spatial.IDLE;
+            HubBundles.Spatial publishedSpatial = hostOwned
+                ? hostHeadTracking.merge(withPending(spatial, spatialPending))
+                : HubBundles.Spatial.IDLE;
             if (hostOwned) {
                 publishedControl = new HubBundles.Control(
                     control.connected, control.model, control.name, control.firmware,
@@ -825,6 +854,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
 
     private void onHostConnected(long generation, boolean audioRoute, boolean wasReadback) {
         String bound;
+        String modelNow;
+        String fwNow;
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             bound = address;
@@ -841,9 +872,12 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 wearPrimary = -1;
                 wearSecondary = -1;
             }
+            modelNow = control.model.isEmpty() ? confirmedModel : control.model;
+            fwNow = control.firmware;
         }
         earDetection.onConnected(bound, wasReadback);
         hostConversation.onConnected(bound, wasReadback);
+        hostHeadTracking.configure(true, bound, modelNow, fwNow, true, generation);
         requestSpatialRefresh();
         sight();
         publish();
@@ -856,12 +890,16 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             int wearCount, boolean audioRoute) {
         int val28 = -1;
         boolean pending28;
+        boolean ownedNow;
+        String boundNow;
+        String resolvedModel;
+        String resolvedFirmware;
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             if (model != null && !model.isEmpty()) confirmedModel = model;
-            String resolvedModel = !nonNull(model).isEmpty() ? model : confirmedModel;
+            resolvedModel = !nonNull(model).isEmpty() ? model : confirmedModel;
             String resolvedName = !nonNull(name).isEmpty() ? name : control.name;
-            String resolvedFirmware = !nonNull(firmware).isEmpty() ? firmware : control.firmware;
+            resolvedFirmware = !nonNull(firmware).isEmpty() ? firmware : control.firmware;
             equalizer = eq == null ? null : eq.clone();
             pendingControls = pending == null ? new int[0] : pending.clone();
             pendingValues = pendingVals == null || pendingVals.isEmpty()
@@ -876,8 +914,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             control = new HubBundles.Control(connected, resolvedModel, resolvedName, resolvedFirmware,
                 control.batteries, controls, containsPending(pendingControls, 0x0d), refreshUntil,
                 audioRoute, false, false, false, wearCount);
+            ownedNow = hostOwned;
+            boundNow = address;
         }
         hostConversation.onControl28Changed(val28, pending28);
+        hostHeadTracking.configure(ownedNow, boundNow, resolvedModel, resolvedFirmware, connected, generation);
         publish();
     }
 
@@ -908,6 +949,19 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             if (closed || !hostOwned || generation != sessionGeneration) return;
         }
         hostConversation.onAudioSource(source);
+    }
+
+    private void onHostMotionPacket(long generation, byte[] packet) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration) return;
+        }
+        hostHeadTracking.onMotionPacket(generation, packet);
+    }
+
+    private void onHostMotionStateChanged(boolean urgent) {
+        if (closed) return;
+        if (urgent) publishImmediate();
+        else publish();
     }
 
     private void onHostConversationChanged(HubBundles.Conversation snapshot) {
@@ -972,12 +1026,19 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     private void onHostDisconnected(long generation) {
+        String bound;
+        String modelNow;
+        String fwNow;
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
+            bound = address;
+            modelNow = confirmedModel;
+            fwNow = control.firmware;
             loseControl();
         }
         earDetection.onDisconnected();
         hostConversation.onDisconnected();
+        hostHeadTracking.configure(true, bound, modelNow, fwNow, false, generation);
         if (hostOwned) requestSpatialRefresh();
         sight();
         publish();
@@ -988,6 +1049,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         boolean owned;
         boolean earAuto;
         String bound;
+        long gen;
         synchronized (this) {
             if (closed || !devAddress.equalsIgnoreCase(address)) return;
             confirmedModel = "";
@@ -998,9 +1060,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             owned = hostOwned;
             earAuto = earAutomation;
             bound = address;
+            gen = sessionGeneration;
         }
         earDetection.configure(owned, earAuto, bound);
         hostConversation.configure(owned, bound);
+        hostHeadTracking.configure(owned, bound, "", "", false, gen);
         if (owned) requestSpatialRefresh();
         DiagnosticLog.i(TAG, "Host cleared state after headset unbonded");
         sight();
@@ -1138,6 +1202,53 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 }
                 return ok ? HubWire.OK : HubWire.FAILED;
             }
+            case HubWire.SPATIAL_ACTION: {
+                synchronized (this) {
+                    if (closed || callback == null) return HubWire.DENIED;
+                    if (!hostOwned) return HubWire.FAILED;
+                }
+                int action = request.getInt("action", -1);
+                Bundle error = new Bundle();
+                boolean ok = true;
+                switch (action) {
+                    case HubBundles.SPATIAL_ACTION_OFF:
+                        ok = applySpatialFixed("", false, error);
+                        break;
+                    case HubBundles.SPATIAL_ACTION_FIXED:
+                        ok = applySpatialFixed("", true, error);
+                        break;
+                    case HubBundles.SPATIAL_ACTION_HEAD_TRACKING:
+                        hostHeadTracking.startTracking();
+                        break;
+                    case HubBundles.SPATIAL_ACTION_BEGIN_CALIBRATION:
+                        hostHeadTracking.beginCalibration();
+                        break;
+                    case HubBundles.SPATIAL_ACTION_CALIBRATE_STEP:
+                        hostHeadTracking.calibrateStep();
+                        break;
+                    case HubBundles.SPATIAL_ACTION_CANCEL_CALIBRATION:
+                        hostHeadTracking.cancelCalibration();
+                        break;
+                    case HubBundles.SPATIAL_ACTION_RECENTER:
+                        hostHeadTracking.recenter();
+                        break;
+                    case HubBundles.SPATIAL_ACTION_SYNC_CALIBRATION:
+                        hostHeadTracking.syncCalibration(
+                            request.getString("address", ""),
+                            request.getString("model", ""),
+                            request.getString("firmware", ""),
+                            request.getDoubleArray("matrix"));
+                        break;
+                    default:
+                        return HubWire.FAILED;
+                }
+                response.putAll(state.toBundle());
+                if (!ok) {
+                    String err = error.getString("status", "");
+                    if (!err.isEmpty()) response.putString("status", err);
+                }
+                return ok ? HubWire.OK : HubWire.FAILED;
+            }
             default:
                 return HubWire.FAILED;
         }
@@ -1147,6 +1258,10 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         boolean owned;
         boolean earAuto;
         String bound;
+        String modelNow;
+        String fwNow;
+        boolean connNow;
+        long gen;
         synchronized (this) {
             if (closed || callback == null) return HubWire.DENIED;
             if (!mode.address.isEmpty()) bind(mode.address);
@@ -1164,9 +1279,14 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             owned = hostOwned;
             earAuto = earAutomation;
             bound = address;
+            modelNow = confirmedModel.isEmpty() ? control.model : confirmedModel;
+            fwNow = control.firmware;
+            connNow = control.connected;
+            gen = sessionGeneration;
         }
         earDetection.configure(owned, earAuto, bound);
         hostConversation.configure(owned, bound);
+        hostHeadTracking.configure(owned, bound, modelNow, fwNow, connNow, gen);
         if (owned) requestSpatialRefresh();
         sight();
         publish();
@@ -1207,6 +1327,10 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         boolean owned;
         boolean earAuto;
         String bound;
+        String modelNow;
+        String fwNow;
+        boolean connNow;
+        long gen;
         synchronized (this) {
             unlinkCallback();
             IBinder link = hello.callback;
@@ -1222,9 +1346,14 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             owned = hostOwned;
             earAuto = earAutomation;
             bound = address;
+            modelNow = confirmedModel.isEmpty() ? control.model : confirmedModel;
+            fwNow = control.firmware;
+            connNow = control.connected;
+            gen = sessionGeneration;
         }
         earDetection.configure(owned, earAuto, bound);
         hostConversation.configure(owned, bound);
+        hostHeadTracking.configure(owned, bound, modelNow, fwNow, connNow, gen);
         sight();
         publish();
         scan.refresh();

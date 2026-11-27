@@ -148,7 +148,21 @@ final class SpatialHost extends Binder {
         profileProxy=null;a2dp=null;
         cleanupComplete=true;
     }
-    private void stopAsync(){if(!closed)handler.post(()->{synchronized(this){if(!closed)stop();}notifyHub();});}
+    private void stopAsync(){
+        if(closed)return;
+        handler.post(()->{
+            boolean stopped;
+            synchronized(this){
+                stopped=!activeAddress.isEmpty();
+                if(!closed)stop();
+            }
+            if(stopped){
+                HubHost hub=HubHost.current();
+                if(hub!=null)hub.onSpatialTrackerStopped();
+            }
+            notifyHub();
+        });
+    }
     private void onExternalSpatialChange(){
         if(closed)return;
         try{renderer.sync();}catch(ReflectiveOperationException|RuntimeException error){
@@ -230,6 +244,79 @@ final class SpatialHost extends Binder {
         renderer.sync();
         lastStatus=enabled?HookStrings.get(context,R.string.hook_fixed_spatial_enabled):HookStrings.get(context,R.string.hook_spatial_disabled);
     }
+    private void startTrackerLocked(String address,Object attr,IBinder tokenOrNull)throws Exception {
+        if(!routeMatches(address))throw new IllegalStateException(HookStrings.get(context, R.string.hook_earbuds_not_current_output));
+        if(audio.getMode()!=AudioManager.MODE_NORMAL)throw new IllegalStateException(HookStrings.get(context, R.string.hook_tracking_paused_call));
+        if(!compatible(attr))throw new IllegalStateException(HookStrings.get(context, R.string.hook_enable_fixed_spatial_first));
+        stop();
+        if(!context.getSystemService(SensorManager.class).getDynamicSensorList(37).isEmpty())
+            throw new IllegalStateException(HookStrings.get(context, R.string.hook_other_head_sensor_active));
+        previousTracker=(Boolean)call("isHeadTrackerEnabled",new Class<?>[]{attributesClass},attr);
+        previousMode=(Integer)call("getDesiredHeadTrackingMode",new Class<?>[0]);
+        Class<?> nativeClass=Class.forName("com.android.bluetooth.ble.app.headset.Spatialcontroller",true,context.getClassLoader());
+        nativeController=nativeClass.getConstructor().newInstance();
+        activeAddress=address;lastPose=SystemClock.elapsedRealtime();sequence=-1;
+        try {
+            // On this exact ROM the JNI boolean is an error flag: false after a full
+            // UHID_CREATE write, true on open/write failure (verified in libspatial).
+            boolean failed=(Boolean)nativeClass.getMethod("createspatialhid",String.class).invoke(nativeController,hidAddress(address));
+            if(failed)throw new IllegalStateException(HookStrings.get(context, R.string.hook_virtual_sensor_creation_failed));
+            if(tokenOrNull!=null){
+                client=tokenOrNull;death=this::stopAsync;
+                tokenOrNull.linkToDeath(death,0);
+            }
+            call("setHeadTrackerEnabled",new Class<?>[]{boolean.class,attributesClass},true,attr);
+            call("setDesiredHeadTrackingMode",new Class<?>[]{int.class},1);
+        }catch(Throwable error){stop();throw error;}
+        lastStatus=HookStrings.get(context, R.string.hook_virtual_sensor_created);
+        handler.postDelayed(watchdog,500);
+        DiagnosticLog.i("HyperPods-X","Created native spatial head tracker");
+    }
+    private void submitPoseLocked(String address,long captured,long next,float[] v)throws Exception {
+        if(activeAddress.isEmpty()||!address.equalsIgnoreCase(activeAddress))throw new IllegalStateException(HookStrings.get(context, R.string.hook_tracking_session_ended));
+        long age=SystemClock.elapsedRealtime()-captured;
+        if(age<0||age>250||next<=sequence||v==null||v.length!=3)throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_pose_stale_invalid));
+        double n=0;for(float x:v){if(!Float.isFinite(x))throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_pose_invalid));n+=x*x;}
+        if(n>10.0)throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_pose_out_of_range));
+        // ROM native code scales integer degrees to signed HID rotation-vector values.
+        // It reorders [yaw,pitch,roll] to [X,Y,Z]; provide the rotation vector in that order.
+        float degrees=(float)(180.0/Math.PI);
+        float[] nativeInput=new float[]{v[2]*degrees,v[0]*degrees,v[1]*degrees};
+        nativeController.getClass().getMethod("sendspatialdata",String.class,float[].class).invoke(nativeController,hidAddress(address),nativeInput);
+        sequence=next;lastPose=SystemClock.elapsedRealtime();
+    }
+    synchronized boolean isRouteMatched(String address){
+        return !closed&&!cleanupComplete&&address!=null&&routeMatches(address);
+    }
+    synchronized boolean isNativeTrackingActive(){
+        return !activeAddress.isEmpty();
+    }
+    void startTrackingLocal(String address)throws Exception {
+        synchronized(this){
+            if(closed||cleanupComplete||!ReloadLifecycle.isActive())throw new IllegalStateException(HookStrings.get(context,R.string.hook_motion_bridge_updated));
+            if(!ReloadLifecycle.canStartOperation())throw new IllegalStateException(HookStrings.get(context,R.string.hook_module_updating));
+            if(!isBoundAddress(address))throw new SecurityException(HookStrings.get(context,R.string.hook_bound_earbuds_only));
+            startTrackerLocked(address,attrs(address),null);
+        }
+        notifyHub();
+    }
+    synchronized boolean submitPoseLocal(String address,long captured,long next,float[] v){
+        if(closed||cleanupComplete||!ReloadLifecycle.isActive())return false;
+        try{
+            submitPoseLocked(address,captured,next,v);
+            return true;
+        }catch(Exception error){
+            return false;
+        }
+    }
+    void stopTrackingLocal(){
+        boolean stopped;
+        synchronized(this){
+            stopped=!activeAddress.isEmpty();
+            stop();
+        }
+        if(stopped)notifyHub();
+    }
     private Bundle execute(int code,Bundle request)throws Exception {
         Bundle result;
         synchronized(this){
@@ -259,45 +346,10 @@ final class SpatialHost extends Binder {
         if(code==SpatialWire.FIXED){
             applyFixedLocked(address,attr,request.getBoolean("enabled"));
         }else if(code==SpatialWire.START){
-            if(!routeMatches(address))throw new IllegalStateException(HookStrings.get(context, R.string.hook_earbuds_not_current_output));
-            if(audio.getMode()!=AudioManager.MODE_NORMAL)throw new IllegalStateException(HookStrings.get(context, R.string.hook_tracking_paused_call));
-            if(!compatible(attr))throw new IllegalStateException(HookStrings.get(context, R.string.hook_enable_fixed_spatial_first));
-            stop();
-            if(!context.getSystemService(SensorManager.class).getDynamicSensorList(37).isEmpty())
-                throw new IllegalStateException(HookStrings.get(context, R.string.hook_other_head_sensor_active));
             IBinder token=request.getBinder("client");if(token==null)throw new SecurityException(HookStrings.get(context, R.string.hook_session_owner_missing));
-            previousTracker=(Boolean)call("isHeadTrackerEnabled",new Class<?>[]{attributesClass},attr);
-            previousMode=(Integer)call("getDesiredHeadTrackingMode",new Class<?>[0]);
-            Class<?> nativeClass=Class.forName("com.android.bluetooth.ble.app.headset.Spatialcontroller",true,context.getClassLoader());
-            nativeController=nativeClass.getConstructor().newInstance();
-            activeAddress=address;lastPose=SystemClock.elapsedRealtime();sequence=-1;
-            try {
-                // On this exact ROM the JNI boolean is an error flag: false after a full
-                // UHID_CREATE write, true on open/write failure (verified in libspatial).
-                boolean failed=(Boolean)nativeClass.getMethod("createspatialhid",String.class).invoke(nativeController,hidAddress(address));
-                if(failed)throw new IllegalStateException(HookStrings.get(context, R.string.hook_virtual_sensor_creation_failed));
-                client=token;death=this::stopAsync;
-                token.linkToDeath(death,0);
-                call("setHeadTrackerEnabled",new Class<?>[]{boolean.class,attributesClass},true,attr);
-                call("setDesiredHeadTrackingMode",new Class<?>[]{int.class},1);
-            }catch(Throwable error){stop();throw error;}
-            lastStatus=HookStrings.get(context, R.string.hook_virtual_sensor_created);
-            handler.postDelayed(watchdog,500);
-            DiagnosticLog.i("HyperPods-X","Created native spatial head tracker");
+            startTrackerLocked(address,attr,token);
         }else if(code==SpatialWire.POSE){
-            if(activeAddress.isEmpty()||!address.equalsIgnoreCase(activeAddress))throw new IllegalStateException(HookStrings.get(context, R.string.hook_tracking_session_ended));
-            long age=SystemClock.elapsedRealtime()-request.getLong("captured",0);
-            long next=request.getLong("sequence",-1);
-            float[] v=request.getFloatArray("vector");
-            if(age<0||age>250||next<=sequence||v==null||v.length!=3)throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_pose_stale_invalid));
-            double n=0;for(float x:v){if(!Float.isFinite(x))throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_pose_invalid));n+=x*x;}
-            if(n>10.0)throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_pose_out_of_range));
-            // ROM native code scales integer degrees to signed HID rotation-vector values.
-            // It reorders [yaw,pitch,roll] to [X,Y,Z]; provide the rotation vector in that order.
-            float degrees=(float)(180.0/Math.PI);
-            float[] nativeInput=new float[]{v[2]*degrees,v[0]*degrees,v[1]*degrees};
-            nativeController.getClass().getMethod("sendspatialdata",String.class,float[].class).invoke(nativeController,hidAddress(address),nativeInput);
-            sequence=next;lastPose=SystemClock.elapsedRealtime();
+            submitPoseLocked(address,request.getLong("captured",0),request.getLong("sequence",-1),request.getFloatArray("vector"));
         }else if(code==SpatialWire.STOP){stop();}
         else throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_unknown_bridge_command));
         result=new Bundle();result.putBoolean("ok",true);result.putString("status",lastStatus);
@@ -306,19 +358,26 @@ final class SpatialHost extends Binder {
         return result;
     }
     private final Runnable watchdog=new Runnable(){
-        @Override public void run(){synchronized(SpatialHost.this){
-            if(activeAddress.isEmpty())return;
-            if(SystemClock.elapsedRealtime()-lastPose>800||!routeMatches(activeAddress)||audio.getMode()!=AudioManager.MODE_NORMAL){
-                stop();lastStatus=HookStrings.get(context, R.string.hook_sensor_cleared_route_changed);return;
+        @Override public void run(){
+            synchronized(SpatialHost.this){
+                if(activeAddress.isEmpty())return;
+                if(SystemClock.elapsedRealtime()-lastPose>800||!routeMatches(activeAddress)||audio.getMode()!=AudioManager.MODE_NORMAL){
+                    stop();lastStatus=HookStrings.get(context, R.string.hook_sensor_cleared_route_changed);
+                } else {
+                    try {
+                        Object device=attrs(activeAddress);
+                        if((Boolean)call("hasHeadTracker",new Class<?>[]{attributesClass},device)&&
+                                !(Boolean)call("isHeadTrackerEnabled",new Class<?>[]{attributesClass},device))
+                            call("setHeadTrackerEnabled",new Class<?>[]{boolean.class,attributesClass},true,device);
+                    }catch(Exception error){DiagnosticLog.w("HyperPods-X","Head tracker association is pending",error);}
+                    handler.postDelayed(this,250);
+                    return;
+                }
             }
-            try {
-                Object device=attrs(activeAddress);
-                if((Boolean)call("hasHeadTracker",new Class<?>[]{attributesClass},device)&&
-                        !(Boolean)call("isHeadTrackerEnabled",new Class<?>[]{attributesClass},device))
-                    call("setHeadTrackerEnabled",new Class<?>[]{boolean.class,attributesClass},true,device);
-            }catch(Exception error){DiagnosticLog.w("HyperPods-X","Head tracker association is pending",error);}
-            handler.postDelayed(this,250);
-        }}
+            HubHost hub=HubHost.current();
+            if(hub!=null)hub.onSpatialTrackerStopped();
+            notifyHub();
+        }
     };
     private static String hidAddress(String address){return "0x"+address.replace(":","");}
     private void stop(){

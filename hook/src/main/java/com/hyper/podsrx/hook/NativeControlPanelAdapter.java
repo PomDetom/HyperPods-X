@@ -59,7 +59,16 @@ final class NativeControlPanelAdapter {
     private final Method hapticFeedback;
     private final Class<?> cardType;
     private final Class<?> itemType;
+    private final Field spatialTwoSection;
+    private final Field spatialThreeSection;
+    private final Field threeSpatialCard;
+    private final Method detailUpdateTwoSpatial;
+    private final Method detailUpdateThreeSpatial;
+    private final Method twoSpatialSetVisible;
+    private final Method detailSetAudioEffectVisible;
     private final Map<ViewGroup, Panel> panels = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<ViewGroup, List<WeakReference<View>>> spatialOrders = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<View, Boolean> reorderedDetails = Collections.synchronizedMap(new WeakHashMap<>());
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable synchronize = this::synchronizePanels;
     private SharedPreferences.OnSharedPreferenceChangeListener listener;
@@ -120,22 +129,25 @@ final class NativeControlPanelAdapter {
         }
 
         void arrange(ViewGroup card, boolean boundDevice) {
-            if (nativeOrder.size() != 4 || card.getChildCount() != 4) return;
-            List<View> items = new ArrayList<>();
-            for (WeakReference<View> reference : nativeOrder) {
-                View item = reference.get();
-                if (item == null || item.getParent() != card) return;
-                items.add(item);
-            }
-            // The native selection API indexes its private item list, not the
-            // child hierarchy. Keep that list and all original listeners intact.
-            int[] order = boundDevice ? new int[] {2, 0, 3, 1} : new int[] {0, 1, 2, 3};
-            for (int position = 0; position < order.length; position++) {
-                View item = items.get(order[position]);
-                if (card.getChildAt(position) == item) continue;
-                card.removeView(item);
-                card.addView(item, position);
-            }
+            arrangeChildren(card, nativeOrder, boundDevice ? new int[] {2, 0, 3, 1} : new int[] {0, 1, 2, 3});
+        }
+    }
+
+    private static void arrangeChildren(ViewGroup card, List<WeakReference<View>> nativeOrder, int[] order) {
+        if (nativeOrder.size() != order.length || card.getChildCount() != order.length) return;
+        List<View> items = new ArrayList<>(order.length);
+        for (WeakReference<View> reference : nativeOrder) {
+            View item = reference.get();
+            if (item == null || item.getParent() != card) return;
+            items.add(item);
+        }
+        // The native selection API indexes its private item list, not the
+        // child hierarchy. Keep that list and all original listeners intact.
+        for (int position = 0; position < order.length; position++) {
+            View item = items.get(order[position]);
+            if (card.getChildAt(position) == item) continue;
+            card.removeView(item);
+            card.addView(item, position);
         }
     }
 
@@ -180,6 +192,30 @@ final class NativeControlPanelAdapter {
         }
         updateState = icon == null ? null : state;
         headsetIcon = icon;
+        Field twoSection = null, threeSection = null, threeCard = null;
+        Method updateTwo = null, updateThree = null, twoVisible = null, detailAudioVis = null;
+        try {
+            Class<?> twoType = Class.forName("com.miui.circulateplus.world.headset.x", false, loader);
+            Class<?> threeType = Class.forName("com.miui.circulateplus.world.headset.h1", false, loader);
+            twoSection = onlyField(detailType, twoType, false);
+            threeSection = onlyField(detailType, threeType, false);
+            threeCard = onlyField(threeType, cardType, false);
+            updateTwo = detailType.getDeclaredMethod("U", int.class);
+            updateTwo.setAccessible(true);
+            updateThree = detailType.getDeclaredMethod("X", int.class);
+            updateThree.setAccessible(true);
+            twoVisible = twoType.getMethod("l", boolean.class);
+            detailAudioVis = detailType.getMethod("setAudioEffectVisible", boolean.class);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            DiagnosticLog.w("HyperPods-X", "Native 3-state spatial panel adapter unavailable", error);
+        }
+        spatialTwoSection = twoSection;
+        spatialThreeSection = threeSection;
+        threeSpatialCard = threeCard;
+        detailUpdateTwoSpatial = updateTwo;
+        detailUpdateThreeSpatial = updateThree;
+        twoSpatialSetVisible = twoVisible;
+        detailSetAudioEffectVisible = detailAudioVis;
     }
 
     private static Field resolveModeField(Class<?> sectionType) {
@@ -295,6 +331,22 @@ final class NativeControlPanelAdapter {
             }
             return chain.proceed();
         });
+        if (adapter.detailUpdateTwoSpatial != null) module.hook(adapter.detailUpdateTwoSpatial).intercept(chain -> {
+            if (!adapter.active()) return chain.proceed();
+            try {
+                View detail = (View) chain.getThisObject();
+                Object info = adapter.deviceInfo.invoke(detail);
+                String target = info == null ? null : (String) adapter.address.get(info);
+                if (adapter.cardTarget(detail.getContext(), target) && chain.getArg(0) instanceof Integer status) {
+                    adapter.applyThreeStateSpatial(detail, status);
+                    return null;
+                }
+                adapter.arrangeSpatialSectionOrder(detail, false);
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                DiagnosticLog.w("HyperPods-X", "Native 3-state spatial switch unavailable", error);
+            }
+            return chain.proceed();
+        });
         adapter.listen();
         installedAdapter = adapter;
         // Package lifecycle callbacks are not replayed by libxposed after reload.
@@ -309,7 +361,7 @@ final class NativeControlPanelAdapter {
             if (key == null || "panel_anc".equals(key) || "panel_anc_pending".equals(key) ||
                 "panel_anc_available".equals(key) || "native_connected".equals(key) ||
                 "panel_readback_until".equals(key) || "panel_audio_route".equals(key) ||
-                "panel_model".equals(key) || "address".equals(key)) {
+                "panel_model".equals(key) || "address".equals(key) || key.startsWith("panel_spatial_")) {
                 scheduleSynchronize();
             }
         };
@@ -429,9 +481,89 @@ final class NativeControlPanelAdapter {
         return mode >= 1 && mode <= 4 ? mode : 0;
     }
 
+    private int currentSpatialState(String target) {
+        if (!freshTarget(target) || !preferences.getBoolean("panel_spatial_available", false)) return -1;
+        return preferences.getInt("panel_spatial_mode",
+            preferences.getBoolean("panel_spatial_enabled", false) ? 1 : 0);
+    }
+
+    private void arrangeSpatialSectionOrder(View detail, boolean spatialAboveAnc) {
+        String pkg = detail.getContext().getPackageName();
+        int ancTitleId = detail.getResources().getIdentifier("anc_card_text", "id", pkg);
+        int ancCardId = detail.getResources().getIdentifier("anc_select_card", "id", pkg);
+        int spatialTitleId = detail.getResources().getIdentifier("mi_audio_effect_card_text", "id", pkg);
+        int spatialCardId = detail.getResources().getIdentifier("mi_audio_effect_select_card", "id", pkg);
+        if (ancTitleId == 0 || ancCardId == 0 || spatialTitleId == 0 || spatialCardId == 0) return;
+        View ancTitle = detail.findViewById(ancTitleId);
+        View ancCard = detail.findViewById(ancCardId);
+        View spatialTitle = detail.findViewById(spatialTitleId);
+        View spatialCard = detail.findViewById(spatialCardId);
+        if (ancTitle == null || ancCard == null || spatialTitle == null || spatialCard == null) return;
+        if (!(ancTitle.getParent() instanceof ViewGroup parent) || ancCard.getParent() != parent ||
+                spatialTitle.getParent() != parent || spatialCard.getParent() != parent) {
+            return;
+        }
+        int spatialTitleIdx = parent.indexOfChild(spatialTitle);
+        int spatialCardIdx = parent.indexOfChild(spatialCard);
+        int ancTitleIdx = parent.indexOfChild(ancTitle);
+        int ancCardIdx = parent.indexOfChild(ancCard);
+        if (spatialAboveAnc) {
+            if (spatialTitleIdx > ancTitleIdx || spatialCardIdx != spatialTitleIdx + 1) {
+                ViewGroup.LayoutParams titleLp = spatialTitle.getLayoutParams();
+                ViewGroup.LayoutParams cardLp = spatialCard.getLayoutParams();
+                parent.removeView(spatialTitle);
+                parent.removeView(spatialCard);
+                int targetIndex = parent.indexOfChild(ancTitle);
+                if (targetIndex < 0) targetIndex = 0;
+                parent.addView(spatialTitle, targetIndex, titleLp);
+                parent.addView(spatialCard, targetIndex + 1, cardLp);
+            }
+            reorderedDetails.put(detail, Boolean.TRUE);
+        } else {
+            if (spatialTitleIdx < ancCardIdx || spatialCardIdx != spatialTitleIdx + 1) {
+                ViewGroup.LayoutParams titleLp = spatialTitle.getLayoutParams();
+                ViewGroup.LayoutParams cardLp = spatialCard.getLayoutParams();
+                parent.removeView(spatialTitle);
+                parent.removeView(spatialCard);
+                int targetIndex = parent.indexOfChild(ancCard) + 1;
+                if (targetIndex <= 0) targetIndex = parent.getChildCount();
+                parent.addView(spatialTitle, targetIndex, titleLp);
+                parent.addView(spatialCard, targetIndex + 1, cardLp);
+            }
+            reorderedDetails.remove(detail);
+        }
+    }
+
+    private void applyThreeStateSpatial(View detail, int status) throws ReflectiveOperationException {
+        if (detailUpdateThreeSpatial == null || spatialTwoSection == null || spatialThreeSection == null ||
+                twoSpatialSetVisible == null || detailSetAudioEffectVisible == null || threeSpatialCard == null) {
+            return;
+        }
+        arrangeSpatialSectionOrder(detail, true);
+        Object two = spatialTwoSection.get(detail);
+        if (two != null) twoSpatialSetVisible.invoke(two, false);
+        detailSetAudioEffectVisible.invoke(detail, false);
+        Object three = spatialThreeSection.get(detail);
+        if (three != null && threeSpatialCard.get(three) instanceof ViewGroup card) {
+            List<WeakReference<View>> order = spatialOrders.get(card);
+            if (order == null && card.getChildCount() == 3) {
+                order = new ArrayList<>(3);
+                for (int i = 0; i < 3; i++) order.add(new WeakReference<>(card.getChildAt(i)));
+                spatialOrders.put(card, order);
+            }
+            if (order != null) arrangeChildren(card, order, new int[] {2, 0, 1});
+        }
+        detailUpdateThreeSpatial.invoke(detail, status);
+    }
+
     private void refresh(View detail) throws ReflectiveOperationException {
         if (!active()) return;
         Context context = detail.getContext();
+        Object info = deviceInfo.invoke(detail);
+        String detailTarget = info == null ? null : (String) address.get(info);
+        if (cardTarget(context, detailTarget)) {
+            applyThreeStateSpatial(detail, currentSpatialState(detailTarget));
+        }
         String pkg = context.getPackageName();
         int cardId = detail.getResources().getIdentifier("anc_select_card", "id", pkg);
         int titleId = detail.getResources().getIdentifier("anc_card_text", "id", pkg);
@@ -668,5 +800,19 @@ final class NativeControlPanelAdapter {
             }
             panels.clear();
         }
+        synchronized (spatialOrders) {
+            for (Map.Entry<ViewGroup, List<WeakReference<View>>> entry : spatialOrders.entrySet()) {
+                arrangeChildren(entry.getKey(), entry.getValue(), new int[] {0, 1, 2});
+            }
+            spatialOrders.clear();
+        }
+        List<View> reordered;
+        synchronized (reorderedDetails) {
+            reordered = new ArrayList<>(reorderedDetails.keySet());
+        }
+        for (View detail : reordered) {
+            arrangeSpatialSectionOrder(detail, false);
+        }
+        reorderedDetails.clear();
     }
 }

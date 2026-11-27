@@ -183,6 +183,10 @@ final class HubReader implements SharedPreferences {
             case "panel_spatial_enabled": return c.spatialEnabled;
             case "panel_spatial_available": return c.spatialAvailable;
             case "panel_spatial_pending": return c.spatialPending;
+            case "panel_spatial_mode":
+                if (!c.spatialAvailable) return -1;
+                if (s.hostOwned && (s.spatial.nativeActive || s.spatial.trackingRequested)) return 2;
+                return c.spatialEnabled ? 1 : 0;
             case "panel_wear_count": return wear;
             // AACP reports primary and secondary ears, so a single in-ear event names no side.
             case "panel_left_wearing": case "panel_right_wearing": return wear == 0 ? 0 : wear == 2 ? 1 : -1;
@@ -197,8 +201,8 @@ final class HubReader implements SharedPreferences {
                 "native_connected", "native_left", "native_right", "native_box", "native_box_history", "native_charging",
                 "widget_headset", "panel_model", "panel_product", "panel_anc", "panel_anc_available", "panel_anc_pending",
                 "panel_readback_until", "panel_audio_route", "panel_ear_detection", "panel_one_bud_anc", "panel_off_mode",
-                "panel_spatial_enabled", "panel_spatial_available", "panel_spatial_pending", "panel_wear_count",
-                "panel_left_wearing", "panel_right_wearing"}) {
+                "panel_spatial_enabled", "panel_spatial_available", "panel_spatial_pending", "panel_spatial_mode",
+                "panel_wear_count", "panel_left_wearing", "panel_right_wearing"}) {
             Object value = value(s, key);
             if (value != null) all.put(key, value);
         }

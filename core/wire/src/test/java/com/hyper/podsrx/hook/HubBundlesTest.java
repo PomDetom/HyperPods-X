@@ -356,4 +356,37 @@ public class HubBundlesTest {
         assertTrue(read.spatial.pending);
         assertEquals("Fixed spatial audio enabled", read.spatial.status);
     }
+
+    @Test public void headTrackingSnapshotAndActionsSurviveTheTrip() {
+        Bundle actionReq = parcel(HubBundles.spatialActionRequest(HubBundles.SPATIAL_ACTION_HEAD_TRACKING));
+        assertEquals(HubBundles.SPATIAL_ACTION_HEAD_TRACKING, actionReq.getInt("action"));
+
+        double[] matrix = new double[] {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        Bundle syncReq = parcel(HubBundles.calibrationSyncRequest("AA:BB:CC:DD:EE:FF", "A3441", "90.1", matrix));
+        assertEquals(HubBundles.SPATIAL_ACTION_SYNC_CALIBRATION, syncReq.getInt("action"));
+        assertEquals("A3441", syncReq.getString("model"));
+        assertEquals("90.1", syncReq.getString("firmware"));
+        assertArrayEquals(matrix, syncReq.getDoubleArray("matrix"), 1e-9);
+
+        HubBundles.Spatial one = new HubBundles.Spatial(
+            true, true, true, true, true, true, true, 1, 1, true, false, "Tracking",
+            true, false, false, 3, false, true, true, false, false,
+            HubBundles.SPATIAL_NOTICE_RECENTERED, "", 100, 50, 50);
+        HubBundles.Spatial two = new HubBundles.Spatial(
+            true, true, true, true, true, true, true, 1, 1, true, false, "Tracking",
+            true, false, false, 3, false, true, true, false, false,
+            HubBundles.SPATIAL_NOTICE_RECENTERED, "", 999, 888, 49);
+        assertTrue(one.sameContent(two));
+
+        HubBundles.Spatial read = HubBundles.Spatial.from(parcel(two.toBundle()));
+        assertTrue(one.sameContent(read));
+        assertTrue(read.calibrated);
+        assertTrue(read.motionActive);
+        assertTrue(read.trackingRequested);
+        assertEquals(3, read.calibrationStep);
+        assertEquals(HubBundles.SPATIAL_NOTICE_RECENTERED, read.noticeCode);
+        assertEquals(999, read.packets);
+        assertEquals(888, read.poses);
+        assertEquals(49, read.rate);
+    }
 }

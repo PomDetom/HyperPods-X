@@ -80,7 +80,7 @@ final class NativeSpatialControlAdapter {
             if (!matched) return chain.proceed();
             try {
             int value = (int) chain.getArg(2);
-            if ((value != 0 && value != 1) || adapter.state() < 0 || preferences.getBoolean("panel_spatial_pending", false)) {
+            if (value < 0 || value > 2 || adapter.state() < 0 || preferences.getBoolean("panel_spatial_pending", false)) {
                 adapter.postRefresh(active, callback, invoke, true);
                 return null;
             }
@@ -94,7 +94,7 @@ final class NativeSpatialControlAdapter {
                 Bundle request = new Bundle();
                 request.putParcelable(BluetoothDevice.EXTRA_DEVICE, device);
                 request.putString("extra_key", "hyperpods_spatial");
-                request.putString("extra_value", value == 1 ? "01" : "00");
+                request.putString("extra_value", value == 2 ? "02" : value == 1 ? "01" : "00");
                 Bundle answer = context.getContentResolver().call(REPOSITORY, "airpodsRepository", "send_command", request);
                 if (answer != null && answer.getInt("extra_command_state", 0) == 1) {
                     if (preferences instanceof HubReader reader) reader.pull();
@@ -176,8 +176,9 @@ final class NativeSpatialControlAdapter {
     private int state() {
         if (!preferences.getBoolean("panel_spatial_available", false)) return -1;
         int pending = pendingTarget;
-        if (pending == 0 || pending == 1) return pending;
-        return preferences.getBoolean("panel_spatial_enabled", false) ? 1 : 0;
+        if (pending >= 0 && pending <= 2) return pending;
+        return preferences.getInt("panel_spatial_mode",
+            preferences.getBoolean("panel_spatial_enabled", false) ? 1 : 0);
     }
 
     private boolean active() { return !closed && ReloadLifecycle.isActive(); }

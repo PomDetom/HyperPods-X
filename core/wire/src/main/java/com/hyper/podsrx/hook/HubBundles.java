@@ -402,7 +402,39 @@ public final class HubBundles {
         return out;
     }
 
-    /** Host-owned spatializer and output preference snapshot projected in {@link State}. */
+    public static final int SPATIAL_ACTION_OFF = 0, SPATIAL_ACTION_FIXED = 1,
+        SPATIAL_ACTION_HEAD_TRACKING = 2, SPATIAL_ACTION_BEGIN_CALIBRATION = 3,
+        SPATIAL_ACTION_CALIBRATE_STEP = 4, SPATIAL_ACTION_CANCEL_CALIBRATION = 5,
+        SPATIAL_ACTION_RECENTER = 6, SPATIAL_ACTION_SYNC_CALIBRATION = 7;
+
+    public static final int SPATIAL_NOTICE_NONE = 0, SPATIAL_NOTICE_CALIBRATE_FIRST = 1,
+        SPATIAL_NOTICE_CONNECT_AND_WEAR_BOTH = 2, SPATIAL_NOTICE_EARBUD_TIMEOUT = 3,
+        SPATIAL_NOTICE_MOTION_UNAVAILABLE = 4, SPATIAL_NOTICE_CALIBRATION_SAVED = 5,
+        SPATIAL_NOTICE_CALIBRATION_CANCELLED = 6, SPATIAL_NOTICE_CALIBRATION_INSUFFICIENT = 7,
+        SPATIAL_NOTICE_CALIBRATION_INCONSISTENT = 8, SPATIAL_NOTICE_RECENTERED = 9,
+        SPATIAL_NOTICE_TRACKING_STOPPED = 10, SPATIAL_NOTICE_KEEP_CONNECTED = 11,
+        SPATIAL_NOTICE_SELECT_EARBUDS_END_CALL = 12, SPATIAL_NOTICE_SYSTEM_SPATIAL_DISABLED = 13,
+        SPATIAL_NOTICE_MOTION_INTERRUPTED = 14, SPATIAL_NOTICE_ENABLE_FAILED = 15;
+
+    /** SPATIAL_ACTION, routing spatial mode, calibration, or recenter command to the host. */
+    public static Bundle spatialActionRequest(int action) {
+        Bundle out = new Bundle();
+        out.putInt("action", action);
+        return out;
+    }
+
+    /** SPATIAL_ACTION_SYNC_CALIBRATION, migrating stored App calibration matrix to the host. */
+    public static Bundle calibrationSyncRequest(String address, String model, String firmware, double[] matrix) {
+        Bundle out = new Bundle();
+        out.putInt("action", SPATIAL_ACTION_SYNC_CALIBRATION);
+        out.putString("address", address == null ? "" : address);
+        out.putString("model", model == null ? "" : model);
+        out.putString("firmware", firmware == null ? "" : firmware);
+        if (matrix != null) out.putDoubleArray("matrix", matrix.clone());
+        return out;
+    }
+
+    /** Host-owned spatializer, calibration, and head tracking snapshot projected in {@link State}. */
     public static final class Spatial {
         public final boolean capable;
         public final boolean available;
@@ -416,6 +448,20 @@ public final class HubBundles {
         public final boolean nativeActive;
         public final boolean pending;
         public final String status;
+        public final boolean calibrated;
+        public final boolean calibrationMode;
+        public final boolean calibrationPreparing;
+        public final int calibrationStep;
+        public final boolean collecting;
+        public final boolean motionActive;
+        public final boolean trackingRequested;
+        public final boolean trackingStarting;
+        public final boolean stopping;
+        public final int noticeCode;
+        public final String noticeDetail;
+        public final int packets;
+        public final int poses;
+        public final int rate;
 
         public static final Spatial IDLE = new Spatial(
             false, false, false, false, false, false, false, -2, -2, false, false, "");
@@ -423,6 +469,19 @@ public final class HubBundles {
         public Spatial(boolean capable, boolean available, boolean enabled, boolean route,
                 boolean compatible, boolean bridge, boolean headAvailable,
                 int actualMode, int desiredMode, boolean nativeActive, boolean pending, String status) {
+            this(capable, available, enabled, route, compatible, bridge, headAvailable,
+                actualMode, desiredMode, nativeActive, pending, status,
+                false, false, false, 0, false, false, false, false, false,
+                SPATIAL_NOTICE_NONE, "", 0, 0, 0);
+        }
+
+        public Spatial(boolean capable, boolean available, boolean enabled, boolean route,
+                boolean compatible, boolean bridge, boolean headAvailable,
+                int actualMode, int desiredMode, boolean nativeActive, boolean pending, String status,
+                boolean calibrated, boolean calibrationMode, boolean calibrationPreparing,
+                int calibrationStep, boolean collecting, boolean motionActive,
+                boolean trackingRequested, boolean trackingStarting, boolean stopping,
+                int noticeCode, String noticeDetail, int packets, int poses, int rate) {
             this.capable = capable;
             this.available = available;
             this.enabled = enabled;
@@ -435,6 +494,20 @@ public final class HubBundles {
             this.nativeActive = nativeActive;
             this.pending = pending;
             this.status = status == null ? "" : status;
+            this.calibrated = calibrated;
+            this.calibrationMode = calibrationMode;
+            this.calibrationPreparing = calibrationPreparing;
+            this.calibrationStep = Math.max(0, Math.min(3, calibrationStep));
+            this.collecting = collecting;
+            this.motionActive = motionActive;
+            this.trackingRequested = trackingRequested;
+            this.trackingStarting = trackingStarting;
+            this.stopping = stopping;
+            this.noticeCode = Math.max(SPATIAL_NOTICE_NONE, noticeCode);
+            this.noticeDetail = noticeDetail == null ? "" : noticeDetail;
+            this.packets = Math.max(0, packets);
+            this.poses = Math.max(0, poses);
+            this.rate = Math.max(0, rate);
         }
 
         public boolean sameContent(Spatial other) {
@@ -444,7 +517,13 @@ public final class HubBundles {
                 && bridge == other.bridge && headAvailable == other.headAvailable
                 && actualMode == other.actualMode && desiredMode == other.desiredMode
                 && nativeActive == other.nativeActive && pending == other.pending
-                && status.equals(other.status);
+                && status.equals(other.status)
+                && calibrated == other.calibrated && calibrationMode == other.calibrationMode
+                && calibrationPreparing == other.calibrationPreparing
+                && calibrationStep == other.calibrationStep && collecting == other.collecting
+                && motionActive == other.motionActive && trackingRequested == other.trackingRequested
+                && trackingStarting == other.trackingStarting && stopping == other.stopping
+                && noticeCode == other.noticeCode && noticeDetail.equals(other.noticeDetail);
         }
 
         public Bundle toBundle() {
@@ -461,6 +540,20 @@ public final class HubBundles {
             out.putBoolean("nativeActive", nativeActive);
             out.putBoolean("pending", pending);
             out.putString("status", status);
+            out.putBoolean("calibrated", calibrated);
+            out.putBoolean("calibrationMode", calibrationMode);
+            out.putBoolean("calibrationPreparing", calibrationPreparing);
+            out.putInt("calibrationStep", calibrationStep);
+            out.putBoolean("collecting", collecting);
+            out.putBoolean("motionActive", motionActive);
+            out.putBoolean("trackingRequested", trackingRequested);
+            out.putBoolean("trackingStarting", trackingStarting);
+            out.putBoolean("stopping", stopping);
+            out.putInt("noticeCode", noticeCode);
+            out.putString("noticeDetail", noticeDetail);
+            out.putInt("packets", packets);
+            out.putInt("poses", poses);
+            out.putInt("rate", rate);
             return out;
         }
 
@@ -478,7 +571,21 @@ public final class HubBundles {
                 in.getInt("desiredMode", -2),
                 in.getBoolean("nativeActive"),
                 in.getBoolean("pending"),
-                in.getString("status", "")
+                in.getString("status", ""),
+                in.getBoolean("calibrated"),
+                in.getBoolean("calibrationMode"),
+                in.getBoolean("calibrationPreparing"),
+                in.getInt("calibrationStep", 0),
+                in.getBoolean("collecting"),
+                in.getBoolean("motionActive"),
+                in.getBoolean("trackingRequested"),
+                in.getBoolean("trackingStarting"),
+                in.getBoolean("stopping"),
+                in.getInt("noticeCode", SPATIAL_NOTICE_NONE),
+                in.getString("noticeDetail", ""),
+                in.getInt("packets", 0),
+                in.getInt("poses", 0),
+                in.getInt("rate", 0)
             );
         }
     }

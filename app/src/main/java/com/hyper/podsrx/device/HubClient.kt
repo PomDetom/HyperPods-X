@@ -53,6 +53,7 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
     private val controlBatteries=MutableStateFlow<List<Battery>>(emptyList())
     @Volatile private var hub:IBinder?=null
     private var hubDeath:IBinder.DeathRecipient?=null
+    @Volatile private var syncedCalibrationKey: String? = null
     @Volatile private var closed=false
     private var retry:Job?=null
     private var backoffMs=MIN_BACKOFF_MS
@@ -153,10 +154,8 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
         }
     }
 
-    fun setSpatialFixed(enabled: Boolean) {
+    fun spatialAction(action: Int) {
         scope.launch {
-            val current = DeviceRepository.state.value.spatial
-            if (current.modeChanging) return@launch
             val binder = hub
             if (binder == null) {
                 DeviceRepository.update {
@@ -164,12 +163,16 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
                 }
                 return@launch
             }
-            val requested = if (enabled) SpatialMode.FIXED else SpatialMode.OFF
-            DeviceRepository.update {
-                it.copy(spatial = it.spatial.copy(modeChanging = true, requestedMode = requested, notice = text("")))
+            val current = DeviceRepository.state.value.spatial
+            if (action == HubBundles.SPATIAL_ACTION_OFF || action == HubBundles.SPATIAL_ACTION_FIXED) {
+                if (current.modeChanging) return@launch
+                val requested = if (action == HubBundles.SPATIAL_ACTION_FIXED) SpatialMode.FIXED else SpatialMode.OFF
+                DeviceRepository.update {
+                    it.copy(spatial = it.spatial.copy(modeChanging = true, requestedMode = requested, notice = text("")))
+                }
             }
             val (status, reply) = runCatching {
-                transact(binder, HubWire.SET_SPATIAL_FIXED, HubBundles.spatialFixedRequest(enabled))
+                transact(binder, HubWire.SPATIAL_ACTION, HubBundles.spatialActionRequest(action))
             }.getOrElse {
                 if (hub === binder) { drop(); connect() }
                 DeviceRepository.update {
@@ -196,7 +199,33 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
                         modeChanging = false, requestedMode = null,
                         notice = errorText?.let(::text) ?: text(R.string.spatial_mode_update_failed)))
                 }
-                DeviceRepository.log(strings(R.string.hub_request_failed, HubWire.SET_SPATIAL_FIXED, errorText ?: status))
+                DeviceRepository.log(strings(R.string.hub_request_failed, HubWire.SPATIAL_ACTION, errorText ?: status))
+            }
+        }
+    }
+
+    fun syncStoredSpatialCalibration(address: String, model: String, firmware: String) {
+        if (address.isBlank() || model.isBlank() || firmware.isBlank()) return
+        val key = "${address.uppercase()}|$model|$firmware"
+        if (syncedCalibrationKey == key) return
+        val prefs = context.getSharedPreferences("spatial_calibration", Context.MODE_PRIVATE)
+        if (!address.equals(prefs.getString("address", ""), ignoreCase = true)
+            || model != prefs.getString("model", "")
+            || firmware != prefs.getString("firmware", "")
+        ) {
+            return
+        }
+        val parsed = prefs.getString("matrix", null)?.split(",")?.mapNotNull { it.toDoubleOrNull() }
+            ?.takeIf { it.size == 9 && it.all { v -> v.isFinite() } } ?: return
+        scope.launch {
+            val binder = hub ?: return@launch
+            val (status, reply) = runCatching {
+                transact(binder, HubWire.SPATIAL_ACTION,
+                    HubBundles.calibrationSyncRequest(address, model, firmware, parsed.toDoubleArray()))
+            }.getOrElse { return@launch }
+            if (status == HubWire.OK) {
+                syncedCalibrationKey = key
+                DeviceRepository.hub(HubBundles.State.from(reply))
             }
         }
     }
@@ -317,6 +346,8 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
         if (DeviceRepository.state.value.hostAacpEnabled) {
             setEarAutomation(DeviceRepository.state.value.earAutomation)
             setHostMode(true)
+            val s = DeviceRepository.state.value
+            syncStoredSpatialCalibration(s.address, s.model, s.firmware)
         } else {
             pushControl()
         }
@@ -365,7 +396,7 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
 
     private fun drop() {
         val binder=hub;val recipient=hubDeath
-        hub=null;hubDeath=null
+        hub=null;hubDeath=null;syncedCalibrationKey=null
         if(binder!=null&&recipient!=null)runCatching{binder.unlinkToDeath(recipient,0)}
     }
 
