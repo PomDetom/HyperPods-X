@@ -28,18 +28,23 @@ class PodsService: Service() {
         fun setControl(id:Int,value:Int) {
             val current=DeviceRepository.state.value.controls[id].orEmpty()
             if (DeviceRepository.state.value.hostAacpEnabled) {
-                if (id == ControlCommands.MODE) {
-                    instance?.hubClient?.submitControl(id, Controls.valuesForWrite(id, value, current))
-                        ?: DeviceRepository.message(R.string.connect_earbuds_first)
-                } else {
-                    DeviceRepository.message(R.string.setting_not_writable)
-                }
+                instance?.hubClient?.submitControl(id, Controls.valuesForWrite(id, value, current))
+                    ?: DeviceRepository.message(R.string.connect_earbuds_first)
                 return
             }
             instance?.control?.enqueue(id,Controls.valuesForWrite(id,value,current)) ?: DeviceRepository.message(R.string.connect_earbuds_first)
         }
-        fun pendingControlValue(id:Int):Int? = instance?.control?.pendingValue(id)
-        fun setEqualizer(values:List<Int>) {instance?.control?.enqueue(EQ_COMMAND,values) ?: DeviceRepository.message(R.string.connect_earbuds_first)}
+        fun pendingControlValue(id:Int):Int? =
+            if (DeviceRepository.state.value.hostAacpEnabled) DeviceRepository.state.value.hub?.pendingValues?.get(id)
+            else instance?.control?.pendingValue(id)
+        fun setEqualizer(values:List<Int>) {
+            if (DeviceRepository.state.value.hostAacpEnabled) {
+                instance?.hubClient?.submitControl(EQ_COMMAND, values)
+                    ?: DeviceRepository.message(R.string.connect_earbuds_first)
+                return
+            }
+            instance?.control?.enqueue(EQ_COMMAND,values) ?: DeviceRepository.message(R.string.connect_earbuds_first)
+        }
         fun previewPopup() {instance?.popup?.show(PopupReason.PREVIEW,preview=true)?:DeviceRepository.message(R.string.start_earbud_service_first)}
         fun previewIsland() {instance?.popup?.show(PopupReason.ISLAND_PREVIEW,preview=true)?:DeviceRepository.message(R.string.start_earbud_service_first)}
         fun spatialRefresh(){instance?.spatial?.refreshNow()}
@@ -71,9 +76,14 @@ class PodsService: Service() {
             }
         }
         fun setCallControl(flipped:Boolean) {
-            val current=DeviceRepository.state.value.controls[0x24]?:return
-            if(current.size<2)return
-            instance?.control?.enqueue(0x24,current.toMutableList().also{it[1]=if(flipped)2 else 3})
+            val current=DeviceRepository.state.value.controls[ControlCommands.CALL]?:return
+            val values=ControlCommands.callControlValues(flipped,current)?:return
+            if (DeviceRepository.state.value.hostAacpEnabled) {
+                instance?.hubClient?.submitControl(ControlCommands.CALL, values)
+                    ?: DeviceRepository.message(R.string.connect_earbuds_first)
+                return
+            }
+            instance?.control?.enqueue(ControlCommands.CALL,values) ?: DeviceRepository.message(R.string.connect_earbuds_first)
         }
     }
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)

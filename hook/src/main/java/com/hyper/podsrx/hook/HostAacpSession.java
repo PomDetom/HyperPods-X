@@ -47,17 +47,16 @@ import kotlin.Unit;
 
 /**
  * Host-owned BR/EDR L2CAP PSM 0x1001 AACP session running inside {@code com.xiaomi.bluetooth}.
- * Drives handshake, readback, and unified setting writes (Phase 4: listening mode 0x0d)
- * independently of the App process.
+ * Drives handshake, readback, and unified setting/EQ writes independently of the App process.
  */
 final class HostAacpSession {
     private static final String TAG = "HyperPods-X";
 
     interface Listener {
-        void onConnected(long generation, boolean audioRoute);
+        void onConnected(long generation, boolean audioRoute, boolean wasReadback);
         void onSnapshot(long generation, boolean connected, String model, String name, String firmware,
-            Map<Integer, int[]> controls, int[] equalizer, int[] pending, long refreshUntil,
-            int wearCount, boolean audioRoute);
+            Map<Integer, int[]> controls, int[] equalizer, int[] pending, Map<Integer, Integer> pendingValues,
+            int adaptiveTarget, long refreshUntil, int wearCount, boolean audioRoute);
         void onBatteries(long generation, List<Battery> values);
         void onKeys(long generation, String address, Map<Integer, byte[]> keys);
         void onCommandResult(HubBundles.CommandResult result);
@@ -87,24 +86,44 @@ final class HostAacpSession {
     private final Set<Integer> seenUnknownOpcodes = new HashSet<>();
     private final AtomicLong socketSessionSeq = new AtomicLong();
     private final Set<Integer> pendingIds = ConcurrentHashMap.newKeySet();
+    private final Map<Integer, Integer> pendingValues = new ConcurrentHashMap<>();
     private final LinkedBlockingQueue<QueuedCommand> outbox = new LinkedBlockingQueue<>();
 
     private final ControlCommands commands = new ControlCommands(
-        (id, values) -> id == ControlCommands.MODE && values.size() >= 1 && values.size() <= 4
-            && values.get(0) >= 1 && values.get(0) <= 4
-            && values.stream().allMatch(v -> v >= 0 && v <= 255),
+        ControlCommands.Companion::isControlAllowed,
         new ControlCommands.Effects() {
             @Override public void accepted(ControlCommands.Command command) {
-                pendingIds.add(command.getId());
+                int id = command.getId();
+                pendingIds.add(id);
+                if (!command.getValues().isEmpty()) {
+                    pendingValues.put(id, command.getValues().get(0));
+                }
+                if (id == ControlCommands.ADAPTIVE && !command.getValues().isEmpty()) {
+                    synchronized (stateLock) {
+                        adaptiveTarget = command.getValues().get(0);
+                    }
+                }
             }
             @Override public void completed(ControlCommands.Command command) {
-                pendingIds.remove(command.getId());
+                int id = command.getId();
+                pendingIds.remove(id);
+                pendingValues.remove(id);
+                if (id == ControlCommands.ADAPTIVE) {
+                    synchronized (stateLock) {
+                        adaptiveTarget = -1;
+                    }
+                }
             }
             @Override public void adaptiveSent() {
                 pendingIds.remove(ControlCommands.ADAPTIVE);
+                pendingValues.remove(ControlCommands.ADAPTIVE);
             }
             @Override public void adaptiveRevoked() {
                 pendingIds.remove(ControlCommands.ADAPTIVE);
+                pendingValues.remove(ControlCommands.ADAPTIVE);
+                synchronized (stateLock) {
+                    adaptiveTarget = -1;
+                }
             }
         }
     );
@@ -133,6 +152,7 @@ final class HostAacpSession {
     private String sessionFirmware = "";
     private final Map<Integer, int[]> lastControls = new LinkedHashMap<>();
     private int[] lastEqualizer;
+    private int adaptiveTarget = -1;
     private int lastWearCount = -1;
     private boolean lastAudioRoute;
     private long controlRefreshUntil;
@@ -233,6 +253,10 @@ final class HostAacpSession {
             view = new ControlCommands.View(sessionConnected, controlRefreshUntil != 0L,
                 controlsListMap, new HashSet<>(pendingIds), toEqList(lastEqualizer));
         }
+        if (id != ControlCommands.ADAPTIVE && id != ControlCommands.CALL && id != ControlCommands.EQUALIZER
+                && valueList.size() == 1 && controlsListMap.containsKey(id)) {
+            valueList = ControlCommands.Companion.valuesForWrite(id, valueList.get(0), controlsListMap.get(id));
+        }
 
         ControlCommands.Admission admission = commands.enqueue(id, valueList, view);
         if (admission instanceof ControlCommands.Admission.Accepted accepted) {
@@ -255,7 +279,9 @@ final class HostAacpSession {
         String reason = switch (rejection) {
             case NOT_CONNECTED -> HubBundles.CommandResult.REASON_NOT_CONNECTED;
             case READING_BACK -> HubBundles.CommandResult.REASON_READING_BACK;
-            default -> (id == ControlCommands.MODE && !valueList.isEmpty() && valueList.get(0) == 1
+            case ADAPTIVE_NOT_READY -> HubBundles.CommandResult.REASON_ADAPTIVE_NOT_READY;
+            case MODE_WHILE_ADAPTIVE -> HubBundles.CommandResult.REASON_MODE_WHILE_ADAPTIVE;
+            case NOT_ALLOWED -> (id == ControlCommands.MODE && !valueList.isEmpty() && valueList.get(0) == 1
                 && !ControlCommands.Companion.isOffModeAllowed(controlsListMap))
                 ? HubBundles.CommandResult.REASON_OFF_MODE_DISABLED
                 : HubBundles.CommandResult.REASON_NOT_ALLOWED;
@@ -302,11 +328,13 @@ final class HostAacpSession {
         commands.opened();
         commands.disconnected(preserve -> Unit.INSTANCE);
         pendingIds.clear();
+        pendingValues.clear();
         synchronized (stateLock) {
             sessionConnected = false;
             controlRefreshUntil = 0L;
             lastControls.clear();
             lastEqualizer = null;
+            adaptiveTarget = -1;
             lastWearCount = -1;
             sessionModel = "";
             sessionName = "";
@@ -341,6 +369,12 @@ final class HostAacpSession {
                 snapshotControls = toListMap(lastControls);
             }
             ControlCommands.Send sendState = commands.beforeSend(cmd, snapshotControls);
+            if (sendState == ControlCommands.Send.NOT_ADAPTIVE) {
+                emitSnapshot(gen);
+                listener.onCommandResult(new HubBundles.CommandResult(HubBundles.CommandResult.REJECTED,
+                    cmd.getId(), cmd.getToken(), gen, HubBundles.CommandResult.REASON_NOT_ADAPTIVE));
+                continue;
+            }
             if (sendState != ControlCommands.Send.SEND) {
                 emitSnapshot(gen);
                 continue;
@@ -355,17 +389,24 @@ final class HostAacpSession {
             }
 
             try {
-                byte[] packet = Aacp.INSTANCE.control(cmd.getId(), cmd.getValues());
+                boolean isEq = cmd.getId() == ControlCommands.EQUALIZER;
+                byte[] packet = isEq
+                    ? Aacp.INSTANCE.equalizer(cmd.getValues())
+                    : Aacp.INSTANCE.control(cmd.getId(), cmd.getValues());
                 long writtenSession = socketSessionSeq.get();
                 synchronized (socket) {
                     OutputStream out = socket.getOutputStream();
                     out.write(packet);
                     out.flush();
                 }
-                DiagnosticLog.i(TAG, "Host AACP control write: id=0x" + Integer.toHexString(cmd.getId())
-                    + " values=" + cmd.getValues() + " token=" + cmd.getToken() + " session=" + writtenSession);
+                DiagnosticLog.i(TAG, (isEq ? "Host AACP equalizer write: values="
+                    : "Host AACP control write: id=0x" + Integer.toHexString(cmd.getId()) + " values=")
+                    + cmd.getValues() + " token=" + cmd.getToken() + " session=" + writtenSession);
 
-                if (!commands.sent(cmd)) continue;
+                if (!commands.sent(cmd)) {
+                    emitSnapshot(gen);
+                    continue;
+                }
 
                 final BluetoothSocket targetSocket = socket;
                 watchdogs.schedule(() -> handleReadbackTimeout(cmd, targetSocket, writtenSession, gen),
@@ -700,7 +741,7 @@ final class HostAacpSession {
             }
             DiagnosticLog.i(TAG, "Host AACP L2CAP channel connected (session=" + socketSession
                 + (wasReadback ? ", readback" : "") + ")");
-            listener.onConnected(gen, audioRoute);
+            listener.onConnected(gen, audioRoute, wasReadback);
 
             OutputStream output = socket.getOutputStream();
             List<byte[]> frames = AacpSessionPolicy.INSTANCE.handshakeFrames();
@@ -772,10 +813,23 @@ final class HostAacpSession {
                             emitSnapshot(gen);
                         }
                     } else if (event instanceof Event.Equalizer eq) {
+                        if (!settled.getAndSet(true)) silentWatchdog.cancel(false);
+                        int[] eqValues = new int[] {eq.getState(), eq.getLow(), eq.getMid(), eq.getHigh()};
+                        List<Integer> eqList = Arrays.asList(eq.getState(), eq.getLow(), eq.getMid(), eq.getHigh());
                         synchronized (stateLock) {
-                            lastEqualizer = new int[] {eq.getState(), eq.getLow(), eq.getMid(), eq.getHigh()};
+                            lastEqualizer = eqValues;
                         }
-                        emitSnapshot(gen);
+                        ControlCommands.Report report = commands.onEqualizer(eqList);
+                        if (report.getExpected() != null && report.getMatched()) {
+                            ControlCommands.Command matchedCmd = report.getExpected();
+                            DiagnosticLog.i(TAG, "Host AACP equalizer confirmed: values=" + eqList
+                                + " token=" + matchedCmd.getToken() + " session=" + socketSession);
+                            emitSnapshot(gen);
+                            listener.onCommandResult(new HubBundles.CommandResult(HubBundles.CommandResult.CONFIRMED,
+                                ControlCommands.EQUALIZER, matchedCmd.getToken(), gen, HubBundles.CommandResult.REASON_NONE));
+                        } else {
+                            emitSnapshot(gen);
+                        }
                     } else if (event instanceof Event.Batteries bats) {
                         listener.onBatteries(gen, bats.getValues());
                     } else if (event instanceof Event.Wearing wear) {
@@ -820,6 +874,9 @@ final class HostAacpSession {
             commands.disconnected(preserve -> {
                 synchronized (stateLock) {
                     sessionConnected = false;
+                    adaptiveTarget = -1;
+                    pendingIds.remove(ControlCommands.ADAPTIVE);
+                    pendingValues.remove(ControlCommands.ADAPTIVE);
                     boolean activeReadback = preserve && controlRefreshUntil > SystemClock.elapsedRealtime();
                     preserved.set(activeReadback);
                     if (!activeReadback) {
@@ -828,6 +885,7 @@ final class HostAacpSession {
                         lastEqualizer = null;
                         lastWearCount = -1;
                         pendingIds.clear();
+                        pendingValues.clear();
                     }
                 }
                 return Unit.INSTANCE;
@@ -849,6 +907,8 @@ final class HostAacpSession {
         Map<Integer, int[]> controlsCopy;
         int[] eqCopy;
         int[] pendingCopy;
+        Map<Integer, Integer> pendingValuesCopy;
+        int adaptiveCopy;
         long refreshUntil;
         int wear;
         boolean audioRoute;
@@ -860,12 +920,14 @@ final class HostAacpSession {
             controlsCopy = copyControls(lastControls);
             eqCopy = lastEqualizer == null ? null : lastEqualizer.clone();
             pendingCopy = toPendingArray();
+            pendingValuesCopy = new LinkedHashMap<>(pendingValues);
+            adaptiveCopy = adaptiveTarget;
             refreshUntil = controlRefreshUntil;
             wear = lastWearCount;
             audioRoute = lastAudioRoute;
         }
         listener.onSnapshot(gen, conn, model, name, firmware, controlsCopy, eqCopy,
-            pendingCopy, refreshUntil, wear, audioRoute);
+            pendingCopy, pendingValuesCopy, adaptiveCopy, refreshUntil, wear, audioRoute);
     }
 
     private int[] toPendingArray() {

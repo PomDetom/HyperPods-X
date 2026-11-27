@@ -91,6 +91,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private long sessionGeneration;
     private int[] equalizer;
     private int[] pendingControls = new int[0];
+    private Map<Integer, Integer> pendingValues = Collections.emptyMap();
+    private int adaptiveTarget = -1;
     private IBinder callback;
     private IBinder.DeathRecipient death;
     private PendingIntent popupCredential, controlTarget;
@@ -173,14 +175,15 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         notifier = new BatteryNotifier(context);
         alerts = notifier.restore(address);
         hostSession = new HostAacpSession(context, new HostAacpSession.Listener() {
-            @Override public void onConnected(long generation, boolean audioRoute) {
-                HubHost.this.onHostConnected(generation, audioRoute);
+            @Override public void onConnected(long generation, boolean audioRoute, boolean wasReadback) {
+                HubHost.this.onHostConnected(generation, audioRoute, wasReadback);
             }
             @Override public void onSnapshot(long generation, boolean connected, String model, String name,
-                    String firmware, Map<Integer, int[]> controls, int[] eq, int[] pending, long refreshUntil,
+                    String firmware, Map<Integer, int[]> controls, int[] eq, int[] pending,
+                    Map<Integer, Integer> pendingValues, int adaptiveTarget, long refreshUntil,
                     int wearCount, boolean audioRoute) {
                 HubHost.this.onHostSnapshot(generation, connected, model, name, firmware, controls, eq,
-                    pending, refreshUntil, wearCount, audioRoute);
+                    pending, pendingValues, adaptiveTarget, refreshUntil, wearCount, audioRoute);
             }
             @Override public void onBatteries(long generation, List<Battery> values) {
                 HubHost.this.onHostBatteries(generation, values);
@@ -513,7 +516,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 : (address.equalsIgnoreCase(preferences.getString("address", ""))
                     ? nonNull(preferences.getString("panel_model", "")) : "");
             next = new HubBundles.State(address, ledger.getReadings(), lidState, model, effectiveModel,
-                control, callback != null, hostOwned, sessionGeneration, equalizer, pendingControls, replace, scan.mode(),
+                control, callback != null, hostOwned, sessionGeneration, equalizer, pendingControls,
+                pendingValues, adaptiveTarget, replace, scan.mode(),
                 parser.broadcasts, parser.trusted, parser.candidates, parser.matches, started);
             state = next;
         }
@@ -595,6 +599,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         control = HubBundles.Control.DISCONNECTED;
         equalizer = null;
         pendingControls = new int[0];
+        pendingValues = Collections.emptyMap();
+        adaptiveTarget = -1;
     }
 
     private void bind(String next) {
@@ -603,6 +609,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         confirmedModel = "";
         equalizer = null;
         pendingControls = new int[0];
+        pendingValues = Collections.emptyMap();
+        adaptiveTarget = -1;
         keys.forgetUnless(next);
         ledger.clear();
         alerts = notifier.restore(next);
@@ -611,12 +619,20 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         DiagnosticLog.i(TAG, "Hub bound to a new headset");
     }
 
-    private void onHostConnected(long generation, boolean audioRoute) {
+    private void onHostConnected(long generation, boolean audioRoute, boolean wasReadback) {
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
-            control = new HubBundles.Control(true, confirmedModel, "", "", Collections.emptyList(),
-                Collections.emptyMap(), containsPending(pendingControls, 0x0d), 0L, audioRoute, false, false, false, -1);
-            equalizer = null;
+            if (wasReadback && control.refreshUntil > SystemClock.elapsedRealtime()) {
+                control = new HubBundles.Control(true, control.model, control.name, control.firmware,
+                    control.batteries, control.controls, containsPending(pendingControls, 0x0d),
+                    control.refreshUntil, audioRoute, false, false, false, control.wearCount);
+            } else {
+                control = new HubBundles.Control(true, confirmedModel, "", "", Collections.emptyList(),
+                    Collections.emptyMap(), containsPending(pendingControls, 0x0d), 0L, audioRoute, false, false, false, -1);
+                equalizer = null;
+                pendingValues = Collections.emptyMap();
+                adaptiveTarget = -1;
+            }
         }
         sight();
         publish();
@@ -624,7 +640,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     private void onHostSnapshot(long generation, boolean connected, String model, String name, String firmware,
-            Map<Integer, int[]> controls, int[] eq, int[] pending, long refreshUntil, int wearCount, boolean audioRoute) {
+            Map<Integer, int[]> controls, int[] eq, int[] pending, Map<Integer, Integer> pendingVals,
+            int adaptive, long refreshUntil, int wearCount, boolean audioRoute) {
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             if (model != null && !model.isEmpty()) confirmedModel = model;
@@ -633,6 +650,10 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             String resolvedFirmware = !nonNull(firmware).isEmpty() ? firmware : control.firmware;
             equalizer = eq == null ? null : eq.clone();
             pendingControls = pending == null ? new int[0] : pending.clone();
+            pendingValues = pendingVals == null || pendingVals.isEmpty()
+                ? Collections.emptyMap()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(pendingVals));
+            adaptiveTarget = adaptive >= 0 && adaptive <= 100 ? adaptive : -1;
             control = new HubBundles.Control(connected, resolvedModel, resolvedName, resolvedFirmware,
                 control.batteries, controls, containsPending(pendingControls, 0x0d), refreshUntil,
                 audioRoute, false, false, false, wearCount);

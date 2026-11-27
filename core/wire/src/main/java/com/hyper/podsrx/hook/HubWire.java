@@ -20,7 +20,7 @@ public final class HubWire {
     public static final String PERMISSION = NativeControlWire.PERMISSION;
     public static final String DESCRIPTOR = APP + ".Hub.v1";
     public static final String CALLBACK_DESCRIPTOR = APP + ".HubCallback.v1";
-    public static final int VERSION = 3;
+    public static final int VERSION = 4;
 
     public static final String EXTRA_CREATED = "created";
     public static final String EXTRA_BINDER = "hub";

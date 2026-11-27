@@ -116,11 +116,32 @@ class ControlCommandsTest {
         assertTrue(log.isEmpty())
     }
 
+    @Test fun leavingAdaptiveKeepsAlreadySentStrengthTarget() {
+        val strength = accept(0x2e, listOf(30))
+        assertFalse(commands.sent(strength))
+        log.clear()
+        commands.onControl(0x0d, listOf(2))
+        assertTrue(commands.isCurrent(strength))
+        assertEquals(30, commands.desiredValue(0x2e))
+        assertFalse("adaptiveRevoked" in log)
+
+        commands.onControl(0x0d, listOf(4))
+        assertIs<Admission.Accepted>(commands.enqueue(0x2e, listOf(50), view()))
+        assertEquals(50, commands.desiredValue(0x2e))
+
+        commands.disconnected {}
+        assertNull(commands.desiredValue(0x2e))
+    }
+
     @Test fun equalizerCompletesOnAnExactReport() {
         val command = accept(256, listOf(2, 10, 20, 30))
-        commands.onEqualizer(listOf(2, 10, 20, 31))
+        val nonMatching = commands.onEqualizer(listOf(2, 10, 20, 31))
+        assertEquals(command, nonMatching.expected)
+        assertFalse(nonMatching.matched)
         assertTrue(commands.isCurrent(command))
-        commands.onEqualizer(listOf(2, 10, 20, 30))
+        val matching = commands.onEqualizer(listOf(2, 10, 20, 30))
+        assertEquals(command, matching.expected)
+        assertTrue(matching.matched)
         assertFalse(commands.isCurrent(command))
     }
 
@@ -178,5 +199,44 @@ class ControlCommandsTest {
             override fun adaptiveRevoked() {}
         })
         assertIs<Admission.Accepted>(commands2.enqueue(0x0d, listOf(1), view(offAllowed)))
+    }
+
+    @Test fun sharedControlValidationCoversAllFourteenSettings() {
+        val toggleIds = listOf(0x1b, 0x28, 0x26, 0x34, 0x0a, 0x25, 0x35)
+        for (id in toggleIds) {
+            assertTrue(ControlCommands.isControlAllowed(id, listOf(1, 0, 0, 0)), "id=$id val=1")
+            assertTrue(ControlCommands.isControlAllowed(id, listOf(2, 9, 0, 0)), "id=$id val=2")
+            assertFalse(ControlCommands.isControlAllowed(id, listOf(0, 0, 0, 0)), "id=$id val=0")
+            assertFalse(ControlCommands.isControlAllowed(id, listOf(3, 0, 0, 0)), "id=$id val=3")
+        }
+        val threeWayIds = listOf(0x01, 0x17, 0x18, 0x23)
+        for (id in threeWayIds) {
+            for (v in 0..2) assertTrue(ControlCommands.isControlAllowed(id, listOf(v)), "id=$id val=$v")
+            assertFalse(ControlCommands.isControlAllowed(id, listOf(3)), "id=$id val=3")
+        }
+        assertTrue(ControlCommands.isControlAllowed(0x0d, listOf(1)))
+        assertTrue(ControlCommands.isControlAllowed(0x0d, listOf(4)))
+        assertFalse(ControlCommands.isControlAllowed(0x0d, listOf(5)))
+        assertTrue(ControlCommands.isControlAllowed(0x2e, listOf(0)))
+        assertTrue(ControlCommands.isControlAllowed(0x2e, listOf(100)))
+        assertFalse(ControlCommands.isControlAllowed(0x2e, listOf(101)))
+        assertFalse(ControlCommands.isControlAllowed(0x1f, listOf(14)))
+        assertTrue(ControlCommands.isControlAllowed(0x1f, listOf(15)))
+        assertTrue(ControlCommands.isControlAllowed(0x1f, listOf(100)))
+        assertFalse(ControlCommands.isControlAllowed(0x1f, listOf(101)))
+        assertFalse(ControlCommands.isControlAllowed(0x99, listOf(1)))
+        assertFalse(ControlCommands.isControlAllowed(0x0d, emptyList()))
+        assertFalse(ControlCommands.isControlAllowed(0x0d, listOf(1, 2, 3, 4, 5)))
+        assertFalse(ControlCommands.isControlAllowed(0x0d, listOf(1, 256)))
+    }
+
+    @Test fun writeHelpersPreserveUneditedBytes() {
+        assertEquals(listOf(42), ControlCommands.valuesForWrite(0x2e, 42, listOf(50, 1, 2, 3)))
+        assertEquals(listOf(60, 80, 7, 9), ControlCommands.valuesForWrite(0x1f, 60, listOf(80, 80, 7, 9)))
+
+        assertEquals(listOf(9, 2, 7, 11), ControlCommands.callControlValues(true, listOf(9, 3, 7, 11)))
+        assertEquals(listOf(9, 3, 7, 11), ControlCommands.callControlValues(false, listOf(9, 2, 7, 11)))
+        assertNull(ControlCommands.callControlValues(true, listOf(9, 3, 7)))
+        assertNull(ControlCommands.callControlValues(true, listOf(9, 3, 7, 256)))
     }
 }

@@ -37,7 +37,8 @@ class DeviceTestReceiver:BroadcastReceiver() {
                 val original=DeviceRepository.state.value.equalizer?:return
                 val band=intent.getIntExtra("band",-1)
                 val value=intent.getIntExtra("value",-1)
-                if(band in 1..3&&value in 0..100)PodsService.setEqualizer(original.toMutableList().also{it[band]=value})
+                val valid = (band == 0 && value in 1..2) || (band in 1..3 && value in 0..100)
+                if(valid)PodsService.setEqualizer(original.toMutableList().also{it[band]=value})
             }
             "call" -> PodsService.setCallControl(intent.getBooleanExtra("flipped",false))
         }

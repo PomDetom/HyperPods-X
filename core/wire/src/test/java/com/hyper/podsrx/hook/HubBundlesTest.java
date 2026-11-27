@@ -166,6 +166,50 @@ public class HubBundlesTest {
         assertFalse(withPending.sameContent(withoutPending));
     }
 
+    @Test public void pendingValuesAdaptiveTargetAndMultiByteCommandsSurviveTheTrip() {
+        HubBundles.CommandRequest eqReq = HubBundles.CommandRequest.from(parcel(
+            new HubBundles.CommandRequest("AA:BB:CC:DD:EE:FF", 5L, 256, new int[] {2, 20, 50, 80}).toBundle()));
+        assertEquals(256, eqReq.id);
+        assertArrayEquals(new int[] {2, 20, 50, 80}, eqReq.values);
+
+        HubBundles.CommandRequest callReq = HubBundles.CommandRequest.from(parcel(
+            new HubBundles.CommandRequest("AA:BB:CC:DD:EE:FF", 5L, 0x24, new int[] {1, 2, 3, 4}).toBundle()));
+        assertEquals(0x24, callReq.id);
+        assertArrayEquals(new int[] {1, 2, 3, 4}, callReq.values);
+
+        for (String reason : List.of(
+                HubBundles.CommandResult.REASON_ADAPTIVE_NOT_READY,
+                HubBundles.CommandResult.REASON_MODE_WHILE_ADAPTIVE,
+                HubBundles.CommandResult.REASON_NOT_ADAPTIVE)) {
+            HubBundles.CommandResult res = HubBundles.CommandResult.from(parcel(
+                new HubBundles.CommandResult(HubBundles.CommandResult.REJECTED, 0x2e, 11L, 5L, reason).toBundle()));
+            assertEquals(reason, res.reason);
+        }
+
+        HubBundles.Control connected = new HubBundles.Control(true, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x0d, new int[] {4}, 0x2e, new int[] {50}), false, 0L, true, false, false, false, 2);
+        Map<Integer, Integer> pendingVals = new LinkedHashMap<>();
+        pendingVals.put(0x1f, 65);
+        HubBundles.State state = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 5L, new int[] {2, 20, 50, 80}, new int[] {0x1f},
+            pendingVals, 73, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        HubBundles.State read = HubBundles.State.from(parcel(state.toBundle()));
+        assertEquals(73, read.adaptiveTarget);
+        assertEquals(Integer.valueOf(65), read.pendingValues.get(0x1f));
+
+        HubBundles.State changedTarget = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 5L, new int[] {2, 20, 50, 80}, new int[] {0x1f},
+            pendingVals, 80, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(read.sameContent(changedTarget));
+
+        Map<Integer, Integer> otherVals = new LinkedHashMap<>();
+        otherVals.put(0x1f, 70);
+        HubBundles.State changedPendingVal = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 5L, new int[] {2, 20, 50, 80}, new int[] {0x1f},
+            otherVals, 73, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(read.sameContent(changedPendingVal));
+    }
+
     @Test public void helloCarriesTheCallbackBinder() {
         Binder callback = new Binder();
         HubBundles.Hello read = HubBundles.Hello.from(parcel(

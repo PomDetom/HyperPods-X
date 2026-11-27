@@ -4,6 +4,23 @@
 
 ---
 
+## AACP 宿主迁移第五阶段：自适应强度、EQ 和其余耳机设置（2026-11-27）
+
+按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第五阶段实现自适应降噪强度（`0x2E`）、独立 EQ（`0x63`）与其余耳机设置写入及回读链路，并在切回自适应模式时保留用户上次强度调整。
+
+- **实现范围**：
+  - [ControlCommands](../core/protocol/src/main/kotlin/com/hyper/podsrx/protocol/ControlCommands.kt) 新增共享校验与多字节辅助方法 `isControlAllowed`、`valuesForWrite`、`callControlValues`；`onEqualizer` 返回 `Report`；`onControl` 在切出自适应模式时仅撤销未发出的待写目标，保留同会话已发送的 `adaptiveTarget` 供切回自适应复用，补齐 [ControlCommandsTest](../core/protocol/src/test/kotlin/com/hyper/podsrx/protocol/ControlCommandsTest.kt) 单测。
+  - [HubWire](../core/wire/src/main/java/com/hyper/podsrx/hook/HubWire.java) 升级至 `VERSION = 4`；[HubBundles](../core/wire/src/main/java/com/hyper/podsrx/hook/HubBundles.java) 扩展 `State.pendingValues`、`State.adaptiveTarget` 与自适应拒绝原因常量，补齐 [HubBundlesTest](../core/wire/src/test/java/com/hyper/podsrx/hook/HubBundlesTest.java) 单测。
+  - [HostAacpSession](../hook/src/main/java/com/hyper/podsrx/hook/HostAacpSession.java) 与 [HubHost](../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java) 开放全部 14 项标准控制项、`0x24` 通话按压映射及 `0x63` EQ 写入与回读确认，并在回读重连期间保留既有控件与 EQ 快照。
+  - [Controls](../app/src/main/java/com/hyper/podsrx/device/Controls.kt)、[PodsService](../app/src/main/java/com/hyper/podsrx/device/PodsService.kt)、[DeviceRepository](../app/src/main/java/com/hyper/podsrx/device/DeviceRepository.kt) 与 [DeviceUiState](../app/src/main/java/com/hyper/podsrx/ui/ios/DeviceUiState.kt) 在宿主模式下路由全部控制项、EQ 与通话按压设置，移除切入自适应时强制重置 `0x2E = 50` 的默认写入，并补齐 [ChimeControlTest](../app/src/test/java/com/hyper/podsrx/device/ChimeControlTest.kt) 与 [ListeningControlsTest](../app/src/test/java/com/hyper/podsrx/ui/ios/ListeningControlsTest.kt) 单测；同步更新 [AACP 完整迁移清单](roadmap/aacp-migration-inventory.md)。
+- **构建与单测门禁**：`core:protocol:test`（135 项）、`core:wire:testDebugUnitTest`（16 项）、`app:testDebugUnitTest`（111 项）、`:hook:compileDebugJavaWithJavac` 与 `:app:assembleDeviceTest` 全部通过。
+- **真机验收（Xiaomi 17 Pro `OS4.0.6.0.XBLCNXM` / AirPods 5 `A3441`，脱敏地址 `XX:XX:XX:XX:3F:48`，固件 `90.3431000025000000.7362`）**：
+  - **自适应强度（`0x2E`）连续调节与保留**：连续拖动滑块发出 `Host AACP control write: id=0x2e values=[67] -> [88] -> [90]`；随后经 `降噪(2) -> 自适应(4) -> 通透(3) -> 自适应(4) -> 关闭(1) -> 自适应(4)` 及融合设备中心切至降噪，未再触发 `0x2e=50` 覆盖写入，切回自适应保留上次调整值。
+  - **独立 EQ（`0x63`）写入与回读**：切换自定均衡器开关 `[1, 67, 91, 82]` 与 `[2, 67, 91, 82]`，经 `3 s` 回读重开通道后均确认 `Host AACP equalizer confirmed` -> `Host control confirmed: id=0x100`。
+  - **其余控制项（以 `0x1B` 单耳降噪验证）**：写入 `[1, 0, 0, 0]` 与 `[2, 0, 0, 0]` 经回读通道确认 `Host AACP control confirmed: id=0x1b` -> `Host control confirmed: id=0x1b`，回读重连期间界面状态保持稳定。
+
+---
+
 ## AACP 宿主迁移第四阶段：四档聆听模式与命令回读（2026-11-27）
 
 按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第四阶段实现四档聆听模式宿主唯一写入队列、写后回读与融合设备中心 HyperOS 4 适配。

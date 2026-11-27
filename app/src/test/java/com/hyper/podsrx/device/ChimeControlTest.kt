@@ -1,9 +1,11 @@
 package com.hyper.podsrx.device
 
 import com.hyper.podsrx.protocol.Aacp
+import com.hyper.podsrx.protocol.ControlCommands
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,5 +33,24 @@ class ChimeControlTest {
                 Aacp.control(0x1f, values))
         }
         assertEquals(listOf(80, 80, 7, 9), current)
+    }
+
+    @Test fun controlsAllowedMatchesSharedProtocolRulesAcrossAllSpecs() {
+        for (spec in Controls.all) {
+            assertTrue(spec.writable)
+            for (v in 0..255) {
+                val expected = when {
+                    spec.toggle -> v in 1..2
+                    spec.range != null -> v in spec.range
+                    else -> spec.choices.any { it.value == v }
+                }
+                assertEquals("Mismatch for id=0x${spec.id.toString(16)} value=$v",
+                    expected, Controls.allowed(spec.id, listOf(v)))
+                assertEquals(expected, ControlCommands.isControlAllowed(spec.id, listOf(v)))
+            }
+        }
+        assertEquals(listOf(1, 2, 5, 9), ControlCommands.callControlValues(true, listOf(1, 3, 5, 9)))
+        assertEquals(listOf(1, 3, 5, 9), ControlCommands.callControlValues(false, listOf(1, 2, 5, 9)))
+        assertNull(ControlCommands.callControlValues(true, listOf(1, 3)))
     }
 }

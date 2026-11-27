@@ -247,6 +247,8 @@ object DeviceRepository {
             )
             if (h.hostOwned && match) {
                 val c = h.control
+                val refreshing = !c.connected && c.refreshUntil > android.os.SystemClock.elapsedRealtime()
+                val keepState = c.connected || refreshing
                 val hostControls = c.controls.mapValues { (_, arr) -> arr.toList() }
                 val wear = when (c.wearCount) {
                     2 -> Event.Wearing(WearState.IN_EAR, WearState.IN_EAR)
@@ -259,15 +261,21 @@ object DeviceRepository {
                     model = h.model.ifBlank { c.model.ifBlank { s.model } },
                     name = c.name.ifBlank { s.name },
                     firmware = c.firmware.ifBlank { s.firmware },
-                    controls = if (c.connected) hostControls else emptyMap(),
-                    equalizer = if (c.connected) h.equalizer?.toList() else null,
-                    pending = if (c.connected) h.pending.toSet() else emptySet(),
-                    controlRefreshUntil = if (c.connected) c.refreshUntil else 0L,
+                    controls = if (keepState) hostControls else emptyMap(),
+                    equalizer = if (keepState) h.equalizer?.toList() else null,
+                    pending = if (keepState) h.pending.toSet() else emptySet(),
+                    adaptiveTarget = if (c.connected && h.adaptiveTarget in 0..100) h.adaptiveTarget else null,
+                    controlRefreshUntil = if (keepState) c.refreshUntil else 0L,
                     wearing = if (c.connected) wear else null,
-                    status = if (c.connected) text(R.string.earbud_control_connected) else text(R.string.waiting_earbuds),
+                    status = when {
+                        c.connected -> text(R.string.earbud_control_connected)
+                        refreshing -> text(R.string.reading_settings)
+                        else -> text(R.string.waiting_earbuds)
+                    },
                 )
             } else if (!h.hostOwned && s.hub?.hostOwned == true) {
-                base.copy(connected = false, controls = emptyMap(), equalizer = null, pending = emptySet(), controlRefreshUntil = 0L, wearing = null)
+                base.copy(connected = false, controls = emptyMap(), equalizer = null, pending = emptySet(),
+                    adaptiveTarget = null, controlRefreshUntil = 0L, wearing = null)
             } else {
                 base
             }
@@ -295,6 +303,9 @@ object DeviceRepository {
             HubBundles.CommandResult.REJECTED -> when (result.reason) {
                 HubBundles.CommandResult.REASON_NOT_CONNECTED -> message(R.string.control_not_connected)
                 HubBundles.CommandResult.REASON_READING_BACK -> message(R.string.reading_settings_wait)
+                HubBundles.CommandResult.REASON_ADAPTIVE_NOT_READY -> message(R.string.wait_adaptive_readback)
+                HubBundles.CommandResult.REASON_MODE_WHILE_ADAPTIVE -> message(R.string.wait_noise_command)
+                HubBundles.CommandResult.REASON_NOT_ADAPTIVE -> message(R.string.select_adaptive_before_adjusting)
                 else -> message(R.string.setting_not_writable)
             }
             else -> message(R.string.setting_send_failed, result.reason.ifBlank { "host" }, control = result.id)

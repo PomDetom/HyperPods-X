@@ -50,6 +50,7 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
     private val lock = Any()
     private val desired = HashMap<Int, Command>()
     private var sequence = 0L
+    private var adaptiveSent = false
 
     @Volatile private var readingBack = false
     @Volatile private var readbackStartedInSession = 0L
@@ -75,6 +76,7 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
                 if (!shouldSendAdaptive(values.first(), adaptiveStrength(view.controls), desired[id]?.values?.firstOrNull()))
                     return Admission.Unchanged
                 desired[id] = command
+                adaptiveSent = false
             } else if (desired.putIfAbsent(id, command) != null) return Admission.Unchanged
             effects.accepted(command)
             return Admission.Accepted(command)
@@ -101,13 +103,22 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
         if (command.id != ADAPTIVE) return true
         // LibrePods streams strength writes without waiting for a matching reply. Keep the sent
         // target separate from the earbud's actual control report.
-        synchronized(lock) { if (desired[command.id] === command) effects.adaptiveSent() }
+        synchronized(lock) {
+            if (desired[command.id] === command) {
+                adaptiveSent = true
+                effects.adaptiveSent()
+            }
+        }
         return false
     }
 
     /** Returns false when something else already settled [command]. */
     fun complete(command: Command): Boolean = synchronized(lock) {
-        if (!desired.remove(command.id, command)) false else { effects.completed(command); true }
+        if (!desired.remove(command.id, command)) false else {
+            if (command.id == ADAPTIVE) adaptiveSent = false
+            effects.completed(command)
+            true
+        }
     }
 
     fun onControl(id: Int, value: List<Int>): Report {
@@ -115,15 +126,19 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
         val matched = expected != null && value.take(expected.values.size) == expected.values
         if (expected != null && matched) complete(expected)
         if (id == MODE && value.firstOrNull() != 4) synchronized(lock) {
-            desired.remove(ADAPTIVE)
-            effects.adaptiveRevoked()
+            if (desired.containsKey(ADAPTIVE) && !adaptiveSent) {
+                desired.remove(ADAPTIVE)
+                effects.adaptiveRevoked()
+            }
         }
         return Report(expected, matched)
     }
 
-    fun onEqualizer(values: List<Int>) {
-        val expected = synchronized(lock) { desired[EQUALIZER] } ?: return
-        if (expected.values == values) complete(expected)
+    fun onEqualizer(values: List<Int>): Report {
+        val expected = synchronized(lock) { desired[EQUALIZER] }
+        val matched = expected != null && expected.values == values
+        if (expected != null && matched) complete(expected)
+        return Report(expected, matched)
     }
 
     /**
@@ -133,6 +148,7 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
     fun disconnected(update: (preserve: Boolean) -> Unit) = synchronized(lock) {
         val preserve = readingBack
         desired.remove(ADAPTIVE)
+        adaptiveSent = false
         if (!preserve) desired.clear()
         update(preserve)
     }
@@ -191,5 +207,29 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
 
         fun isOffModeAllowed(controls: Map<Int, List<Int>>): Boolean =
             controls[OFF_MODE_OPTION]?.firstOrNull() != 2
+
+        /** Validates the 14 standard AACP controls shared between the host and app. */
+        fun isControlAllowed(id: Int, values: List<Int>): Boolean {
+            if (values.size !in 1..4 || values.any { it !in 0..255 }) return false
+            val first = values[0]
+            return when (id) {
+                MODE -> first in 1..4
+                ADAPTIVE -> first in 0..100
+                0x1f -> first in 15..100
+                0x01, 0x17, 0x18, 0x23 -> first in 0..2
+                0x1b, 0x28, 0x26, OFF_MODE_OPTION, 0x0a, 0x25, 0x35 -> first in 1..2
+                else -> false
+            }
+        }
+
+        /** Preserves unreported tail bytes for multi-byte controls except adaptive strength. */
+        fun valuesForWrite(id: Int, value: Int, current: List<Int>): List<Int> =
+            if (id == ADAPTIVE) listOf(value) else listOf(value) + current.drop(1).take(3)
+
+        /** Flips the call press mapping byte while preserving all four reported bytes. */
+        fun callControlValues(flipped: Boolean, current: List<Int>): List<Int>? {
+            if (current.size != 4 || current.any { it !in 0..255 }) return null
+            return current.toMutableList().apply { this[1] = if (flipped) 2 else 3 }
+        }
     }
 }

@@ -98,7 +98,7 @@ internal fun requestListeningMode(intent: ListeningIntentState, mode: Int): List
     return intent.copy(
         serial = serial,
         mode = ListeningTarget(0x0d, mode, serial),
-        strength = if (mode == 4) ListeningTarget(0x2e, 50, serial) else null,
+        strength = null,
         modeFailure = 0, strengthFailure = 0,
     )
 }

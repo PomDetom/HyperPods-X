@@ -339,6 +339,9 @@ public final class HubBundles {
         public static final String REASON_NONE = "",
             REASON_NOT_CONNECTED = "not_connected",
             REASON_READING_BACK = "reading_back",
+            REASON_ADAPTIVE_NOT_READY = "adaptive_not_ready",
+            REASON_MODE_WHILE_ADAPTIVE = "mode_while_adaptive",
+            REASON_NOT_ADAPTIVE = "not_adaptive",
             REASON_NOT_ALLOWED = "not_allowed",
             REASON_OFF_MODE_DISABLED = "off_mode_disabled",
             REASON_STALE_SESSION = "stale_session",
@@ -405,6 +408,10 @@ public final class HubBundles {
         public final int[] equalizer;
         /** Control IDs currently awaiting confirmation on the host queue. */
         public final int[] pending;
+        /** First submitted byte per pending control ID on the host queue. */
+        public final Map<Integer, Integer> pendingValues;
+        /** Active adaptive strength write target (0..100), or -1 when inactive. */
+        public final int adaptiveTarget;
         /** The hub owns the bound headset's popup in place of the ROM's. */
         public final boolean replaceSystemPopup;
         public final int scanMode;
@@ -438,6 +445,16 @@ public final class HubBundles {
                 Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
                 int[] pending, boolean replaceSystemPopup, int scanMode,
                 int broadcasts, int trusted, int candidates, int matches, long started) {
+            this(address, readings, lid, product, model, control, appAlive, hostOwned, sessionGeneration,
+                equalizer, pending, Collections.emptyMap(), -1, replaceSystemPopup, scanMode,
+                broadcasts, trusted, candidates, matches, started);
+        }
+
+        public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
+                Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
+                int[] pending, Map<Integer, Integer> pendingValues, int adaptiveTarget,
+                boolean replaceSystemPopup, int scanMode,
+                int broadcasts, int trusted, int candidates, int matches, long started) {
             this.address = address == null ? "" : address;
             this.readings = Collections.unmodifiableMap(new LinkedHashMap<>(readings));
             this.lid = lid;
@@ -449,6 +466,10 @@ public final class HubBundles {
             this.sessionGeneration = sessionGeneration;
             this.equalizer = equalizer == null ? null : equalizer.clone();
             this.pending = pending == null ? new int[0] : pending.clone();
+            this.pendingValues = pendingValues == null || pendingValues.isEmpty()
+                ? Collections.emptyMap()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(pendingValues));
+            this.adaptiveTarget = adaptiveTarget >= 0 && adaptiveTarget <= 100 ? adaptiveTarget : -1;
             this.replaceSystemPopup = replaceSystemPopup;
             this.scanMode = scanMode;
             this.broadcasts = broadcasts;
@@ -459,7 +480,8 @@ public final class HubBundles {
         }
 
         public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1, "",
-            Control.DISCONNECTED, false, false, 0L, null, new int[0], false, SCAN_OFF, 0, 0, 0, 0, 0);
+            Control.DISCONNECTED, false, false, 0L, null, new int[0], Collections.emptyMap(), -1,
+            false, SCAN_OFF, 0, 0, 0, 0, 0);
 
         /** Equal but for reading refresh times, which consumers need not hear about. */
         public boolean sameContent(State other) {
@@ -467,7 +489,8 @@ public final class HubBundles {
             return other != null && address.equals(other.address) && lid == other.lid && product == other.product
                 && model.equals(other.model) && appAlive == other.appAlive && hostOwned == other.hostOwned
                 && sessionGeneration == other.sessionGeneration && Arrays.equals(equalizer, other.equalizer)
-                && Arrays.equals(pending, other.pending)
+                && Arrays.equals(pending, other.pending) && pendingValues.equals(other.pendingValues)
+                && adaptiveTarget == other.adaptiveTarget
                 && replaceSystemPopup == other.replaceSystemPopup
                 && scanMode == other.scanMode && started == other.started && control.sameContent(other.control)
                 && BatteryLedgerKt.content(readings).equals(BatteryLedgerKt.content(other.readings));
@@ -492,6 +515,14 @@ public final class HubBundles {
             out.putLong("sessionGeneration", sessionGeneration);
             if (equalizer != null) out.putIntArray("equalizer", equalizer.clone());
             out.putIntArray("pending", pending.clone());
+            if (!pendingValues.isEmpty()) {
+                Bundle pv = new Bundle();
+                for (Map.Entry<Integer, Integer> entry : pendingValues.entrySet()) {
+                    pv.putInt(String.valueOf(entry.getKey()), entry.getValue());
+                }
+                out.putBundle("pendingValues", pv);
+            }
+            out.putInt("adaptiveTarget", adaptiveTarget);
             out.putBoolean("replaceSystemPopup", replaceSystemPopup);
             out.putInt("scanMode", scanMode);
             out.putInt("broadcasts", broadcasts);
@@ -507,10 +538,19 @@ public final class HubBundles {
             Control control = Control.from(in.getBundle("control"));
             int[] eq = in.getIntArray("equalizer");
             int[] pend = in.getIntArray("pending");
+            Map<Integer, Integer> pendingValues = new LinkedHashMap<>();
+            Bundle pv = in.getBundle("pendingValues");
+            if (pv != null) {
+                for (String key : pv.keySet()) {
+                    Integer id = parseComponent(key);
+                    if (id != null) pendingValues.put(id, pv.getInt(key));
+                }
+            }
             return new State(in.getString("address"), HubBundles.readings(in.getBundle("readings")),
                 in.getInt("lid", LID_UNKNOWN), in.getInt("product", -1), in.getString("model", control.model),
                 control, in.getBoolean("appAlive"), in.getBoolean("hostOwned"), in.getLong("sessionGeneration"),
-                eq, pend == null ? new int[0] : pend, in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
+                eq, pend == null ? new int[0] : pend, pendingValues, in.getInt("adaptiveTarget", -1),
+                in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
                 in.getInt("broadcasts"), in.getInt("trusted"), in.getInt("candidates"), in.getInt("matches"),
                 in.getLong("started"));
         }
