@@ -4,6 +4,23 @@
 
 ---
 
+## AACP 宿主迁移第四阶段：四档聆听模式与命令回读（2026-11-27）
+
+按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第四阶段实现四档聆听模式宿主唯一写入队列、写后回读与融合设备中心 HyperOS 4 适配。
+
+- **实现范围**：
+  - [ControlCommands](../core/protocol/src/main/kotlin/com/hyper/podsrx/protocol/ControlCommands.kt) 新增 `OFF_MODE_OPTION = 0x34`、`isOffModeAllowed()` 及 `0x34 == 2` 时对关闭档（`MODE = 1`）的拦截门控，补齐 [ControlCommandsTest](../core/protocol/src/test/kotlin/com/hyper/podsrx/protocol/ControlCommandsTest.kt) 单测。
+  - [HubWire](../core/wire/src/main/java/com/hyper/podsrx/hook/HubWire.java) 升级至 `VERSION = 3` 并新增 `SUBMIT_CONTROL` 与 `ON_COMMAND_RESULT`；[HubBundles](../core/wire/src/main/java/com/hyper/podsrx/hook/HubBundles.java) 扩展 `CommandRequest`、`CommandResult`（含 `ACCEPTED/CONFIRMED/UNCHANGED/REJECTED/TIMEOUT/FAILED` 与失败原因码）及 `State.pending`，补齐 [HubBundlesTest](../core/wire/src/test/java/com/hyper/podsrx/hook/HubBundlesTest.java) 单测。
+  - [HostAacpSession](../hook/src/main/java/com/hyper/podsrx/hook/HostAacpSession.java)、[HubHost](../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java) 与 [NativeControlHost](../hook/src/main/java/com/hyper/podsrx/hook/NativeControlHost.java) 接入 `ControlCommands` 唯一宿主写入队列、写后 `3 s` 回读重开通道与 `12 s` 确认超时；App 停止时融合设备中心降噪请求直连宿主会话。
+  - [HubClient](../app/src/main/java/com/hyper/podsrx/device/HubClient.kt)、[DeviceRepository](../app/src/main/java/com/hyper/podsrx/device/DeviceRepository.kt) 与 [PodsService](../app/src/main/java/com/hyper/podsrx/device/PodsService.kt) 在宿主模式下将 `0x0d` 四档聆听模式写入路由至 `HubWire.SUBMIT_CONTROL` 并消费 `ON_COMMAND_RESULT` 与 `State.pending` 回读状态。
+  - [NativeControlPanelAdapter](../hook/src/main/java/com/hyper/podsrx/hook/NativeControlPanelAdapter.java) 适配 HyperOS 4 `com.miui.circulateplus.world.headset.r` 双整型字段反射（优先取 `b`）、`headset_adaptive_selector` 图标回退、3000 ms 乐观选中与失败/超时回滚、MIUIX 触感反馈，以及 `关闭 - 通透 - 自适应 - 降噪` 排列顺序。
+- **构建与单测门禁**：`core:protocol:test`（132 项）、`core:wire:testDebugUnitTest`（15 项）、`app:testDebugUnitTest`（110 项）、`:hook:compileDebugJavaWithJavac` 与 `:app:assembleDeviceTest` 全部通过。
+- **真机验收（Xiaomi 17 Pro `OS4.0.6.0.XBLCNXM` / AirPods 5 `A3441`，脱敏地址 `XX:XX:XX:XX:3F:48`，固件 `90.3431000025000000.7362`）**：
+  - **融合设备中心四档直写与动效**：`com.milink.service:ui` 成功加载 `Native adaptive headset panel adapter ready` 并展示 `关闭 - 通透 - 自适应 - 降噪` 四档；点击即时跳转目标档位且动效与回读正常，日志确认四档均走 `Submitted native panel anc request to host: 4/3/1/2` -> `Host AACP control write` -> `Host AACP control confirmed`。
+  - **App 与融合设备中心同步**：通过原生卡片进入设置页（`Opening module headset settings from native card`）在 App 内切换模式（`4`/`2`），日志确认 `Host control accepted` -> `Host AACP control write` -> `Host AACP control confirmed` -> `Host control confirmed`，双端状态一致。
+
+---
+
 ## AACP 宿主迁移第三阶段：宿主会话与读取链路（2026-11-27）
 
 按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第三阶段实现宿主 AACP 会话与读取链路，在 `com.xiaomi.bluetooth` 独立恢复绑定、授权与 BR/EDR L2CAP `PSM 0x1001` 会话。

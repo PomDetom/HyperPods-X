@@ -47,6 +47,8 @@ final class NativeControlPanelAdapter {
     private final Method artwork;
     private final Field nativeItems;
     private final Class<?> detailType;
+    private static final long OPTIMISTIC_MS = 3000L;
+    private static final long OPTIMISTIC_TIMEOUT_CHECK_MS = 3050L;
     private final Method updateState;
     private final Field headsetIcon;
     private String cardArtworkName;
@@ -54,6 +56,7 @@ final class NativeControlPanelAdapter {
     private final Field ancSection;
     private final Field sectionOwner;
     private final Field currentNativeMode;
+    private final Method hapticFeedback;
     private final Class<?> cardType;
     private final Class<?> itemType;
     private final Map<ViewGroup, Panel> panels = Collections.synchronizedMap(new WeakHashMap<>());
@@ -76,11 +79,44 @@ final class NativeControlPanelAdapter {
         String address;
         long lastRequest;
         int lastMode;
+        int optimisticMode;
+        long optimisticUntil;
+        boolean sawPending;
         Panel(View detail, View adaptive, String address, ViewGroup card) {
             this.detail = new WeakReference<>(detail);
             this.adaptive = new WeakReference<>(adaptive);
             this.address = address;
             for (int i = 0; i < card.getChildCount(); i++) nativeOrder.add(new WeakReference<>(card.getChildAt(i)));
+        }
+
+        void startOptimistic(int mode, boolean pending) {
+            optimisticMode = mode;
+            optimisticUntil = SystemClock.elapsedRealtime() + OPTIMISTIC_MS;
+            sawPending = pending;
+        }
+
+        void clearOptimistic() {
+            optimisticMode = 0;
+            optimisticUntil = 0;
+            sawPending = false;
+        }
+
+        int resolveDisplayMode(int confirmed, boolean pending, long now) {
+            if (confirmed < 1 || confirmed > 4) {
+                clearOptimistic();
+                return 0;
+            }
+            if (optimisticMode == 0) return confirmed;
+            if (confirmed == optimisticMode) {
+                clearOptimistic();
+                return confirmed;
+            }
+            if (pending) sawPending = true;
+            if (now >= optimisticUntil || (sawPending && !pending)) {
+                clearOptimistic();
+                return confirmed;
+            }
+            return optimisticMode;
         }
 
         void arrange(ViewGroup card, boolean boundDevice) {
@@ -118,11 +154,20 @@ final class NativeControlPanelAdapter {
         Class<?> sectionType = Class.forName("com.miui.circulateplus.world.headset.r", false, loader);
         ancSection = onlyField(detailType, sectionType, false);
         sectionOwner = onlyField(sectionType, detailType, false);
-        currentNativeMode = onlyField(sectionType, int.class, true);
+        currentNativeMode = resolveModeField(sectionType);
         updateMode = sectionType.getDeclaredMethod("M", int.class);
         updateMode.setAccessible(true);
         artwork = detailType.getDeclaredMethod("C", deviceInfo.getReturnType());
         artwork.setAccessible(true);
+        Method haptic = null;
+        try {
+            Class<?> hapticHelper = Class.forName("com.miui.circulate.world.utils.y", false, loader);
+            haptic = hapticHelper.getDeclaredMethod("a", View.class);
+            haptic.setAccessible(true);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            DiagnosticLog.w("HyperPods-X", "Native MIUIX haptic helper unavailable", error);
+        }
+        hapticFeedback = haptic;
         // a0() sets the card image from a single generic AirPods drawable on every state update.
         // Without it the card keeps that drawable; the controls do not depend on it.
         Method state = null;
@@ -135,6 +180,31 @@ final class NativeControlPanelAdapter {
         }
         updateState = icon == null ? null : state;
         headsetIcon = icon;
+    }
+
+    private static Field resolveModeField(Class<?> sectionType) {
+        List<Field> fields = new ArrayList<>();
+        for (Field field : sectionType.getDeclaredFields()) {
+            int modifiers = field.getModifiers();
+            if (field.getType() == int.class && !Modifier.isStatic(modifiers) && !Modifier.isFinal(modifiers)) {
+                fields.add(field);
+            }
+        }
+        Field selected = fields.size() == 1 ? fields.get(0) : null;
+        if (selected == null) {
+            for (Field field : fields) {
+                if ("b".equals(field.getName())) {
+                    selected = field;
+                    break;
+                }
+            }
+        }
+        if (selected == null) {
+            DiagnosticLog.w("HyperPods-X", "Native headset section mode field ambiguous; count=" + fields.size());
+            return null;
+        }
+        selected.setAccessible(true);
+        return selected;
     }
 
     private static Field onlyField(Class<?> owner, Class<?> type, boolean mutable) throws ReflectiveOperationException {
@@ -186,12 +256,12 @@ final class NativeControlPanelAdapter {
             if (panel != null) {
                 try {
                     View detail = panel.detail.get();
-                    int mode = detail == null ? 0 : adapter.confirmedMode(detail);
-                    if (mode >= 1 && mode <= 4) {
-                        // Native callbacks optimistically select a requested mode.
-                        // Keep selection on the acknowledged AACP state until its update.
-                        if (panel.lastMode == mode) return null;
-                        return chain.proceed(new Object[] {index(mode)});
+                    int confirmed = detail == null ? 0 : adapter.confirmedMode(detail);
+                    if (confirmed >= 1 && confirmed <= 4) {
+                        int displayMode = panel.resolveDisplayMode(confirmed,
+                            adapter.preferences.getBoolean("panel_anc_pending", false), SystemClock.elapsedRealtime());
+                        if (panel.lastMode == displayMode) return null;
+                        return chain.proceed(new Object[] {index(displayMode)});
                     }
                 } catch (ReflectiveOperationException | RuntimeException error) {
                     DiagnosticLog.w("HyperPods-X", "Native headset selection unavailable", error);
@@ -203,7 +273,16 @@ final class NativeControlPanelAdapter {
             if (!adapter.active()) return chain.proceed();
             try {
                 View detail = (View) adapter.sectionOwner.get(chain.getThisObject());
-                if (adapter.confirmedMode(detail) != 0) {
+                int confirmed = adapter.confirmedMode(detail);
+                if (confirmed != 0) {
+                    Panel panel = adapter.panelForDetail(detail);
+                    if (panel != null && chain.getArg(0) instanceof Integer rawMode) {
+                        int requested = aacpFromNative(rawMode);
+                        if (requested >= 1 && requested <= 4 && requested != confirmed) {
+                            panel.startOptimistic(requested, adapter.preferences.getBoolean("panel_anc_pending", false));
+                            adapter.scheduleOptimisticCheck();
+                        }
+                    }
                     // Both provider updates and optimistic click callbacks enter here.
                     // Native unknown-mode handling hides and rebuilds the section for
                     // adaptive; update its state in place instead.
@@ -237,10 +316,25 @@ final class NativeControlPanelAdapter {
         preferences.registerOnSharedPreferenceChangeListener(listener);
     }
 
+    private final Runnable optimisticCheck = this::synchronizePanels;
+
     private synchronized void scheduleSynchronize() {
         if (!active()) return;
         main.removeCallbacks(synchronize);
         main.postDelayed(synchronize, 50);
+    }
+
+    private synchronized void scheduleOptimisticCheck() {
+        if (!active()) return;
+        main.removeCallbacks(optimisticCheck);
+        main.postDelayed(optimisticCheck, OPTIMISTIC_TIMEOUT_CHECK_MS);
+    }
+
+    private Panel panelForDetail(View detail) {
+        if (detail == null) return null;
+        int cardId = detail.getResources().getIdentifier("anc_select_card", "id", detail.getContext().getPackageName());
+        View view = cardId == 0 ? null : detail.findViewById(cardId);
+        return view instanceof ViewGroup card ? panels.get(card) : null;
     }
 
     private void synchronizePanels() {
@@ -348,9 +442,12 @@ final class NativeControlPanelAdapter {
         int mode = confirmedMode(detail);
         Panel panel = panels.get(card);
         if (mode == 0) {
-            if (panel != null) panel.arrange(card, false);
-            if (panel != null) panel.lastMode = 0;
-            if (panel != null && panel.adaptive.get() != null) panel.adaptive.get().setVisibility(View.GONE);
+            if (panel != null) {
+                panel.clearOptimistic();
+                panel.arrange(card, false);
+                panel.lastMode = 0;
+                if (panel.adaptive.get() != null) panel.adaptive.get().setVisibility(View.GONE);
+            }
             return;
         }
         boolean layoutChanged = panel == null || card.getVisibility() != View.VISIBLE || title.getVisibility() != View.VISIBLE;
@@ -358,7 +455,8 @@ final class NativeControlPanelAdapter {
         if (panel == null) {
             if (card.getChildCount() != 3) return;
             for (int i = 0; i < 3; i++) if (!itemType.isInstance(card.getChildAt(i))) return;
-            int iconId = detail.getResources().getIdentifier("headset_noise_cancel_selector", "drawable", pkg);
+            int iconId = detail.getResources().getIdentifier("headset_adaptive_selector", "drawable", pkg);
+            if (iconId == 0) iconId = detail.getResources().getIdentifier("headset_noise_cancel_selector", "drawable", pkg);
             int textId = detail.getResources().getIdentifier("circulate_headset_control_anc_noise_cancel", "string", pkg);
             int toolsTextId = detail.getResources().getIdentifier("tools_text", "id", pkg);
             if (iconId == 0 || textId == 0 || toolsTextId == 0) return;
@@ -383,17 +481,19 @@ final class NativeControlPanelAdapter {
         panel.address = target;
         adaptive.setVisibility(View.VISIBLE);
         panel.arrange(card, true);
-        Object section = ancSection.get(detail);
-        if (section != null) currentNativeMode.setInt(section, switch (mode) { case 1 -> 2; case 2 -> 0; case 3 -> 1; default -> -1; });
-        if (panel.lastMode != mode) {
-            selectItem.invoke(card, index(mode));
-            panel.lastMode = mode;
-        }
+        boolean pending = preferences.getBoolean("panel_anc_pending", false);
+        int displayMode = panel.resolveDisplayMode(mode, pending, SystemClock.elapsedRealtime());
         boolean enabled = preferences.getBoolean("native_connected", false) &&
-            preferences.getLong("panel_readback_until", 0) == 0 && !preferences.getBoolean("panel_anc_pending", false);
+            preferences.getLong("panel_readback_until", 0) == 0;
         for (int i = 0; i < card.getChildCount(); i++) {
             View item = card.getChildAt(i);
             if (item.isEnabled() != enabled) item.setEnabled(enabled);
+        }
+        Object section = ancSection.get(detail);
+        if (section != null && currentNativeMode != null) currentNativeMode.setInt(section, switch (displayMode) { case 1 -> 2; case 2 -> 0; case 3 -> 1; default -> -1; });
+        if (panel.lastMode != displayMode) {
+            selectItem.invoke(card, index(displayMode));
+            panel.lastMode = displayMode;
         }
         if (layoutChanged) {
             card.setVisibility(View.VISIBLE);
@@ -409,6 +509,16 @@ final class NativeControlPanelAdapter {
         }
     }
 
+    private void performHaptic(View clicked) {
+        if (hapticFeedback != null) {
+            try {
+                hapticFeedback.invoke(null, clicked);
+                return;
+            } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        }
+        clicked.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+    }
+
     private void requestAdaptive(Panel panel, View clicked) {
         if (!active()) return;
         try {
@@ -418,11 +528,15 @@ final class NativeControlPanelAdapter {
                 preferences.getInt("panel_anc", 0) == 4 || preferences.getBoolean("panel_anc_pending", false) ||
                 now - panel.lastRequest < 300) return;
             panel.lastRequest = now;
-            clicked.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+            performHaptic(clicked);
+            panel.startOptimistic(4, false);
+            refresh(detail);
+            scheduleOptimisticCheck();
             String target = panel.address;
             Context context = clicked.getContext().getApplicationContext();
             pendingCommands.incrementAndGet();
             try { commands.execute(() -> {
+                boolean accepted = false;
                 try {
                     if (!fresh(target) || preferences.getBoolean("panel_anc_pending", false)) return;
                     BluetoothManager manager = context.getSystemService(BluetoothManager.class);
@@ -432,15 +546,23 @@ final class NativeControlPanelAdapter {
                     request.putString("extra_value", "04");
                     request.putParcelable(BluetoothDevice.EXTRA_DEVICE, manager.getAdapter().getRemoteDevice(target));
                     Bundle result = context.getContentResolver().call(REPOSITORY, "airpodsRepository", "send_command", request);
-                    if (result == null || result.getInt("extra_command_state", 0) != 1)
-                        DiagnosticLog.w("HyperPods-X", "Native adaptive request was not accepted");
+                    accepted = result != null && result.getInt("extra_command_state", 0) == 1;
+                    if (!accepted) DiagnosticLog.w("HyperPods-X", "Native adaptive request was not accepted");
                 } catch (RuntimeException error) {
                     DiagnosticLog.w("HyperPods-X", "Native adaptive request unavailable", error);
                 } finally {
                     pendingCommands.decrementAndGet();
+                    if (!accepted && active()) {
+                        main.post(() -> {
+                            panel.clearOptimistic();
+                            synchronizePanels();
+                        });
+                    }
                 }
             }); } catch (RuntimeException error) {
                 pendingCommands.decrementAndGet();
+                panel.clearOptimistic();
+                synchronizePanels();
                 throw error;
             }
         } catch (ReflectiveOperationException | RuntimeException error) {
@@ -450,6 +572,10 @@ final class NativeControlPanelAdapter {
 
     private static int index(int mode) {
         return switch (mode) { case 1 -> 2; case 2 -> 1; case 3 -> 0; default -> 3; };
+    }
+
+    private static int aacpFromNative(int nativeMode) {
+        return switch (nativeMode) { case 0 -> 2; case 1 -> 3; case 2 -> 1; case 3 -> 4; default -> 0; };
     }
 
     private boolean active() { return !closed && ReloadLifecycle.isActive(); }

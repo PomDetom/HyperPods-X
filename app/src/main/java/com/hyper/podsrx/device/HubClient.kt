@@ -73,6 +73,7 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
             when(code) {
                 HubWire.ON_STATE -> DeviceRepository.hub(HubBundles.State.from(payload))
                 HubWire.ON_LID -> onLid(payload.getInt("event"),HubBundles.lidPopup(payload))
+                HubWire.ON_COMMAND_RESULT -> DeviceRepository.onHostCommandResult(HubBundles.CommandResult.from(payload))
             }
             return true
         }
@@ -130,6 +131,40 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
         scope.launch {
             val binder = hub ?: return@launch
             call(binder, HubWire.REQUEST_RECONNECT, Bundle())
+        }
+    }
+
+    fun submitControl(id: Int, values: List<Int>) {
+        scope.launch {
+            val binder = hub
+            if (binder == null) {
+                DeviceRepository.onHostCommandResult(
+                    HubBundles.CommandResult(HubBundles.CommandResult.FAILED, id, 0L, 0L, HubBundles.CommandResult.REASON_NOT_CONNECTED)
+                )
+                return@launch
+            }
+            val s = DeviceRepository.state.value
+            val generation = s.hub?.sessionGeneration ?: 0L
+            val request = HubBundles.CommandRequest(s.address, generation, id, values.toIntArray()).toBundle()
+            val (status, reply) = runCatching { transact(binder, HubWire.SUBMIT_CONTROL, request) }.getOrElse {
+                if (hub === binder) { drop(); connect() }
+                DeviceRepository.onHostCommandResult(
+                    HubBundles.CommandResult(HubBundles.CommandResult.FAILED, id, 0L, generation, HubBundles.CommandResult.REASON_SEND_FAILED)
+                )
+                return@launch
+            }
+            when {
+                status == HubWire.OK -> DeviceRepository.onHostCommandResult(HubBundles.CommandResult.from(reply))
+                reply.getBoolean("retired") || status == HubWire.DENIED -> {
+                    if (hub === binder) { drop(); connect() }
+                    DeviceRepository.onHostCommandResult(
+                        HubBundles.CommandResult(HubBundles.CommandResult.REJECTED, id, 0L, generation, HubBundles.CommandResult.REASON_STALE_SESSION)
+                    )
+                }
+                else -> DeviceRepository.onHostCommandResult(
+                    HubBundles.CommandResult(HubBundles.CommandResult.FAILED, id, 0L, generation, HubBundles.CommandResult.REASON_SEND_FAILED)
+                )
+            }
         }
     }
 

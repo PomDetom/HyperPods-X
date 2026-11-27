@@ -27,6 +27,15 @@ class PodsService: Service() {
         private const val A2DP_ACTIVE_DEVICE_CHANGED="android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED"
         fun setControl(id:Int,value:Int) {
             val current=DeviceRepository.state.value.controls[id].orEmpty()
+            if (DeviceRepository.state.value.hostAacpEnabled) {
+                if (id == ControlCommands.MODE) {
+                    instance?.hubClient?.submitControl(id, Controls.valuesForWrite(id, value, current))
+                        ?: DeviceRepository.message(R.string.connect_earbuds_first)
+                } else {
+                    DeviceRepository.message(R.string.setting_not_writable)
+                }
+                return
+            }
             instance?.control?.enqueue(id,Controls.valuesForWrite(id,value,current)) ?: DeviceRepository.message(R.string.connect_earbuds_first)
         }
         fun pendingControlValue(id:Int):Int? = instance?.control?.pendingValue(id)

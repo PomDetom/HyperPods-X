@@ -61,6 +61,8 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
         if (id == ADAPTIVE && !canAdjustAdaptive(view.connected, view.controls, view.pending))
             return Admission.Rejected(Rejection.ADAPTIVE_NOT_READY)
         if (id == MODE && ADAPTIVE in view.pending) return Admission.Rejected(Rejection.MODE_WHILE_ADAPTIVE)
+        if (id == MODE && values.firstOrNull() == 1 && !isOffModeAllowed(view.controls))
+            return Admission.Rejected(Rejection.NOT_ALLOWED)
         val admitted = when (id) {
             CALL -> values.size == 4 && values.all { it in 0..255 } && values[1] in 2..3 && view.controls[CALL]?.getOrNull(1) in 2..3
             EQUALIZER -> view.equalizer != null && values.size == 4 && values[0] in 1..2 && values.drop(1).all { it in 0..100 }
@@ -162,6 +164,7 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
 
     companion object {
         const val MODE = 0x0d
+        const val OFF_MODE_OPTION = 0x34
         const val ADAPTIVE = 0x2e
         const val CALL = 0x24
         /** Not an AACP control id; the equalizer has its own packet. */
@@ -185,5 +188,8 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
 
         fun shouldSendAdaptive(value: Int, reported: Int?, target: Int?): Boolean =
             value != target && (target != null || value != reported)
+
+        fun isOffModeAllowed(controls: Map<Int, List<Int>>): Boolean =
+            controls[OFF_MODE_OPTION]?.firstOrNull() != 2
     }
 }

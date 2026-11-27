@@ -226,9 +226,16 @@ final class NativeControlHost {
 
     private boolean send(String command, int value) {
         HubHost hub = HubHost.current();
+        String registeredAddress = preferences.getString("address", "");
+        if ("anc".equals(command) && hub != null && hub.isHostOwned()) {
+            if (!livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false) ||
+                preferences.getLong("panel_readback_until", 0) != 0) return false;
+            boolean accepted = hub.submitPanelControl(registeredAddress, 0x0d, value);
+            if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel anc request to host: " + value);
+            return accepted;
+        }
         // The app hands this over when it joins the hub; it outlives the app's process.
         PendingIntent callback = hub == null ? null : hub.controlTarget();
-        String registeredAddress = preferences.getString("address", "");
         if (callback == null || !livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false) ||
             preferences.getLong("panel_readback_until", 0) != 0) return false;
         try {

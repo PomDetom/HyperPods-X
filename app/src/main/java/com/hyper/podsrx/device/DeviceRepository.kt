@@ -23,6 +23,7 @@ import com.hyper.podsrx.i18n.stringResolver
 import com.hyper.podsrx.i18n.text
 import com.hyper.podsrx.protocol.Battery
 import com.hyper.podsrx.protocol.BatteryLedger
+import com.hyper.podsrx.protocol.ControlCommands
 import com.hyper.podsrx.protocol.Event
 import com.hyper.podsrx.protocol.Reading
 import com.hyper.podsrx.protocol.WearState
@@ -260,17 +261,44 @@ object DeviceRepository {
                     firmware = c.firmware.ifBlank { s.firmware },
                     controls = if (c.connected) hostControls else emptyMap(),
                     equalizer = if (c.connected) h.equalizer?.toList() else null,
+                    pending = if (c.connected) h.pending.toSet() else emptySet(),
+                    controlRefreshUntil = if (c.connected) c.refreshUntil else 0L,
                     wearing = if (c.connected) wear else null,
                     status = if (c.connected) text(R.string.earbud_control_connected) else text(R.string.waiting_earbuds),
                 )
             } else if (!h.hostOwned && s.hub?.hostOwned == true) {
-                base.copy(connected = false, controls = emptyMap(), equalizer = null, wearing = null)
+                base.copy(connected = false, controls = emptyMap(), equalizer = null, pending = emptySet(), controlRefreshUntil = 0L, wearing = null)
             } else {
                 base
             }
         }
         if (h.model.isNotBlank() && h.address.equals(state.value.address, true)) model(h.model)
         if (h.product >= 0) product(h.product)
+        saveDiagnostics()
+    }
+    fun onHostCommandResult(result: HubBundles.CommandResult) {
+        val currentGeneration = state.value.hub?.sessionGeneration ?: 0L
+        if (result.sessionGeneration > 0L && currentGeneration > 0L && result.sessionGeneration != currentGeneration) return
+        val title = Controls.all.find { it.id == result.id }?.titleRes
+            ?: if (result.id == ControlCommands.EQUALIZER) R.string.equalizer else R.string.settings
+        when (result.status) {
+            HubBundles.CommandResult.ACCEPTED -> {
+                update { it.copy(message = "", messageCode = 0, messageControl = null, messageText = text("")) }
+                log("Host control accepted: id=0x${result.id.toString(16)} token=${result.token} gen=${result.sessionGeneration}")
+            }
+            HubBundles.CommandResult.CONFIRMED -> {
+                update { it.copy(message = "", messageCode = 0, messageControl = null, messageText = text("")) }
+                log("Host control confirmed: id=0x${result.id.toString(16)} token=${result.token} gen=${result.sessionGeneration}")
+            }
+            HubBundles.CommandResult.UNCHANGED -> Unit
+            HubBundles.CommandResult.TIMEOUT -> message(R.string.setting_unconfirmed, text(title), control = result.id)
+            HubBundles.CommandResult.REJECTED -> when (result.reason) {
+                HubBundles.CommandResult.REASON_NOT_CONNECTED -> message(R.string.control_not_connected)
+                HubBundles.CommandResult.REASON_READING_BACK -> message(R.string.reading_settings_wait)
+                else -> message(R.string.setting_not_writable)
+            }
+            else -> message(R.string.setting_send_failed, result.reason.ifBlank { "host" }, control = result.id)
+        }
         saveDiagnostics()
     }
     fun batterySummary():String = listOf(4 to strings(R.string.left),2 to strings(R.string.right),8 to strings(R.string.case_short)).joinToString(" · ") { (id,label) ->

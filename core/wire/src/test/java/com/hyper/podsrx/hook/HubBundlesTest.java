@@ -137,6 +137,35 @@ public class HubBundlesTest {
         assertFalse(read.sameContent(nextGen));
     }
 
+    @Test public void commandRequestResultAndPendingSurviveTheTrip() {
+        HubBundles.CommandRequest req = HubBundles.CommandRequest.from(parcel(
+            new HubBundles.CommandRequest("AA:BB:CC:DD:EE:FF", 4L, 0x0d, new int[] {3}).toBundle()));
+        assertEquals("AA:BB:CC:DD:EE:FF", req.address);
+        assertEquals(4L, req.sessionGeneration);
+        assertEquals(0x0d, req.id);
+        assertArrayEquals(new int[] {3}, req.values);
+
+        HubBundles.CommandResult res = HubBundles.CommandResult.from(parcel(
+            new HubBundles.CommandResult(HubBundles.CommandResult.REJECTED, 0x0d, 19L, 4L,
+                HubBundles.CommandResult.REASON_OFF_MODE_DISABLED).toBundle()));
+        assertEquals(HubBundles.CommandResult.REJECTED, res.status);
+        assertEquals(0x0d, res.id);
+        assertEquals(19L, res.token);
+        assertEquals(4L, res.sessionGeneration);
+        assertEquals(HubBundles.CommandResult.REASON_OFF_MODE_DISABLED, res.reason);
+
+        HubBundles.Control connected = new HubBundles.Control(true, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x0d, new int[] {2}), true, 0L, true, false, false, false, 2);
+        HubBundles.State withPending = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 4L, null, new int[] {0x0d},
+            true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        HubBundles.State withoutPending = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 4L, null, new int[0],
+            true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertArrayEquals(new int[] {0x0d}, HubBundles.State.from(parcel(withPending.toBundle())).pending);
+        assertFalse(withPending.sameContent(withoutPending));
+    }
+
     @Test public void helloCarriesTheCallbackBinder() {
         Binder callback = new Binder();
         HubBundles.Hello read = HubBundles.Hello.from(parcel(

@@ -90,6 +90,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private boolean hostOwned;
     private long sessionGeneration;
     private int[] equalizer;
+    private int[] pendingControls = new int[0];
     private IBinder callback;
     private IBinder.DeathRecipient death;
     private PendingIntent popupCredential, controlTarget;
@@ -175,15 +176,20 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             @Override public void onConnected(long generation, boolean audioRoute) {
                 HubHost.this.onHostConnected(generation, audioRoute);
             }
-            @Override public void onSnapshot(long generation, String model, String name, String firmware,
-                    Map<Integer, int[]> controls, int[] eq, int wearCount, boolean audioRoute) {
-                HubHost.this.onHostSnapshot(generation, model, name, firmware, controls, eq, wearCount, audioRoute);
+            @Override public void onSnapshot(long generation, boolean connected, String model, String name,
+                    String firmware, Map<Integer, int[]> controls, int[] eq, int[] pending, long refreshUntil,
+                    int wearCount, boolean audioRoute) {
+                HubHost.this.onHostSnapshot(generation, connected, model, name, firmware, controls, eq,
+                    pending, refreshUntil, wearCount, audioRoute);
             }
             @Override public void onBatteries(long generation, List<Battery> values) {
                 HubHost.this.onHostBatteries(generation, values);
             }
             @Override public void onKeys(long generation, String devAddress, Map<Integer, byte[]> pushedKeys) {
                 HubHost.this.onHostKeys(generation, devAddress, pushedKeys);
+            }
+            @Override public void onCommandResult(HubBundles.CommandResult result) {
+                HubHost.this.onHostCommandResult(result);
             }
             @Override public void onDisconnected(long generation) {
                 HubHost.this.onHostDisconnected(generation);
@@ -215,6 +221,17 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     @Override public String address() { return address; }
+
+    synchronized boolean isHostOwned() { return hostOwned; }
+
+    boolean submitPanelControl(String targetAddress, int id, int value) {
+        synchronized (this) {
+            if (closed || !hostOwned) return false;
+        }
+        HubBundles.CommandResult result = hostSession.submitControl(targetAddress, 0L, id, new int[] {value});
+        return result.status == HubBundles.CommandResult.ACCEPTED
+            || result.status == HubBundles.CommandResult.UNCHANGED;
+    }
 
     synchronized PendingIntent controlTarget() { return controlTarget; }
 
@@ -496,7 +513,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 : (address.equalsIgnoreCase(preferences.getString("address", ""))
                     ? nonNull(preferences.getString("panel_model", "")) : "");
             next = new HubBundles.State(address, ledger.getReadings(), lidState, model, effectiveModel,
-                control, callback != null, hostOwned, sessionGeneration, equalizer, replace, scan.mode(),
+                control, callback != null, hostOwned, sessionGeneration, equalizer, pendingControls, replace, scan.mode(),
                 parser.broadcasts, parser.trusted, parser.candidates, parser.matches, started);
             state = next;
         }
@@ -577,6 +594,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         if (control.connected) controlLostAt = SystemClock.elapsedRealtime();
         control = HubBundles.Control.DISCONNECTED;
         equalizer = null;
+        pendingControls = new int[0];
     }
 
     private void bind(String next) {
@@ -584,6 +602,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         address = next;
         confirmedModel = "";
         equalizer = null;
+        pendingControls = new int[0];
         keys.forgetUnless(next);
         ledger.clear();
         alerts = notifier.restore(next);
@@ -596,7 +615,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             control = new HubBundles.Control(true, confirmedModel, "", "", Collections.emptyList(),
-                Collections.emptyMap(), false, 0L, audioRoute, false, false, false, -1);
+                Collections.emptyMap(), containsPending(pendingControls, 0x0d), 0L, audioRoute, false, false, false, -1);
             equalizer = null;
         }
         sight();
@@ -604,8 +623,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         scan.refresh();
     }
 
-    private void onHostSnapshot(long generation, String model, String name, String firmware,
-            Map<Integer, int[]> controls, int[] eq, int wearCount, boolean audioRoute) {
+    private void onHostSnapshot(long generation, boolean connected, String model, String name, String firmware,
+            Map<Integer, int[]> controls, int[] eq, int[] pending, long refreshUntil, int wearCount, boolean audioRoute) {
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             if (model != null && !model.isEmpty()) confirmedModel = model;
@@ -613,10 +632,26 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             String resolvedName = !nonNull(name).isEmpty() ? name : control.name;
             String resolvedFirmware = !nonNull(firmware).isEmpty() ? firmware : control.firmware;
             equalizer = eq == null ? null : eq.clone();
-            control = new HubBundles.Control(true, resolvedModel, resolvedName, resolvedFirmware,
-                control.batteries, controls, false, 0L, audioRoute, false, false, false, wearCount);
+            pendingControls = pending == null ? new int[0] : pending.clone();
+            control = new HubBundles.Control(connected, resolvedModel, resolvedName, resolvedFirmware,
+                control.batteries, controls, containsPending(pendingControls, 0x0d), refreshUntil,
+                audioRoute, false, false, false, wearCount);
         }
         publish();
+    }
+
+    private void onHostCommandResult(HubBundles.CommandResult result) {
+        if (result == null) return;
+        synchronized (this) {
+            if (closed || !hostOwned || result.sessionGeneration != sessionGeneration) return;
+        }
+        callApp(HubWire.ON_COMMAND_RESULT, result.toBundle());
+    }
+
+    private static boolean containsPending(int[] pending, int id) {
+        if (pending == null) return false;
+        for (int p : pending) if (p == id) return true;
+        return false;
     }
 
     private void onHostBatteries(long generation, List<Battery> values) {
@@ -762,6 +797,17 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 }
                 if (!owned) return HubWire.FAILED;
                 hostSession.requestReconnect();
+                return HubWire.OK;
+            }
+            case HubWire.SUBMIT_CONTROL: {
+                synchronized (this) {
+                    if (callback == null) return HubWire.DENIED;
+                    if (!hostOwned) return HubWire.FAILED;
+                }
+                HubBundles.CommandRequest cmd = HubBundles.CommandRequest.from(request);
+                HubBundles.CommandResult result = hostSession.submitControl(cmd.address, cmd.sessionGeneration,
+                    cmd.id, cmd.values);
+                response.putAll(result.toBundle());
                 return HubWire.OK;
             }
             default:

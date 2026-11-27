@@ -302,6 +302,81 @@ public final class HubBundles {
         }
     }
 
+    /** SUBMIT_CONTROL, sent to the host's unified ControlCommands queue. */
+    public static final class CommandRequest {
+        public final String address;
+        public final long sessionGeneration;
+        public final int id;
+        public final int[] values;
+
+        public CommandRequest(String address, long sessionGeneration, int id, int[] values) {
+            this.address = address == null ? "" : address;
+            this.sessionGeneration = sessionGeneration;
+            this.id = id;
+            this.values = values == null ? new int[0] : values.clone();
+        }
+
+        public Bundle toBundle() {
+            Bundle out = new Bundle();
+            out.putString("address", address);
+            out.putLong("sessionGeneration", sessionGeneration);
+            out.putInt("id", id);
+            out.putIntArray("values", values.clone());
+            return out;
+        }
+
+        public static CommandRequest from(Bundle in) {
+            if (in == null) return new CommandRequest("", 0L, 0, new int[0]);
+            int[] values = in.getIntArray("values");
+            return new CommandRequest(in.getString("address"), in.getLong("sessionGeneration"),
+                in.getInt("id"), values == null ? new int[0] : values);
+        }
+    }
+
+    /** Result of SUBMIT_CONTROL or asynchronous ON_COMMAND_RESULT completion. */
+    public static final class CommandResult {
+        public static final int ACCEPTED = 1, CONFIRMED = 2, UNCHANGED = 3, REJECTED = 4, TIMEOUT = 5, FAILED = 6;
+        public static final String REASON_NONE = "",
+            REASON_NOT_CONNECTED = "not_connected",
+            REASON_READING_BACK = "reading_back",
+            REASON_NOT_ALLOWED = "not_allowed",
+            REASON_OFF_MODE_DISABLED = "off_mode_disabled",
+            REASON_STALE_SESSION = "stale_session",
+            REASON_ADDRESS_MISMATCH = "address_mismatch",
+            REASON_SEND_FAILED = "send_failed",
+            REASON_TIMEOUT = "timeout";
+
+        public final int status;
+        public final int id;
+        public final long token;
+        public final long sessionGeneration;
+        public final String reason;
+
+        public CommandResult(int status, int id, long token, long sessionGeneration, String reason) {
+            this.status = status;
+            this.id = id;
+            this.token = token;
+            this.sessionGeneration = sessionGeneration;
+            this.reason = reason == null ? "" : reason;
+        }
+
+        public Bundle toBundle() {
+            Bundle out = new Bundle();
+            out.putInt("status", status);
+            out.putInt("id", id);
+            out.putLong("token", token);
+            out.putLong("sessionGeneration", sessionGeneration);
+            out.putString("reason", reason);
+            return out;
+        }
+
+        public static CommandResult from(Bundle in) {
+            if (in == null) return new CommandResult(FAILED, 0, 0L, 0L, REASON_NONE);
+            return new CommandResult(in.getInt("status", FAILED), in.getInt("id"),
+                in.getLong("token"), in.getLong("sessionGeneration"), in.getString("reason"));
+        }
+    }
+
     // hub -> app and other hosts
 
     public static final int LID_UNKNOWN = -1, LID_CLOSED = 0, LID_OPEN = 1;
@@ -328,6 +403,8 @@ public final class HubBundles {
         public final long sessionGeneration;
         /** Confirmed EQ tuple [state, low, mid, high], or null when unreported. */
         public final int[] equalizer;
+        /** Control IDs currently awaiting confirmation on the host queue. */
+        public final int[] pending;
         /** The hub owns the bound headset's popup in place of the ROM's. */
         public final boolean replaceSystemPopup;
         public final int scanMode;
@@ -353,6 +430,14 @@ public final class HubBundles {
                 Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
                 boolean replaceSystemPopup, int scanMode,
                 int broadcasts, int trusted, int candidates, int matches, long started) {
+            this(address, readings, lid, product, model, control, appAlive, hostOwned, sessionGeneration,
+                equalizer, new int[0], replaceSystemPopup, scanMode, broadcasts, trusted, candidates, matches, started);
+        }
+
+        public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
+                Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
+                int[] pending, boolean replaceSystemPopup, int scanMode,
+                int broadcasts, int trusted, int candidates, int matches, long started) {
             this.address = address == null ? "" : address;
             this.readings = Collections.unmodifiableMap(new LinkedHashMap<>(readings));
             this.lid = lid;
@@ -363,6 +448,7 @@ public final class HubBundles {
             this.hostOwned = hostOwned;
             this.sessionGeneration = sessionGeneration;
             this.equalizer = equalizer == null ? null : equalizer.clone();
+            this.pending = pending == null ? new int[0] : pending.clone();
             this.replaceSystemPopup = replaceSystemPopup;
             this.scanMode = scanMode;
             this.broadcasts = broadcasts;
@@ -373,7 +459,7 @@ public final class HubBundles {
         }
 
         public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1, "",
-            Control.DISCONNECTED, false, false, 0L, null, false, SCAN_OFF, 0, 0, 0, 0, 0);
+            Control.DISCONNECTED, false, false, 0L, null, new int[0], false, SCAN_OFF, 0, 0, 0, 0, 0);
 
         /** Equal but for reading refresh times, which consumers need not hear about. */
         public boolean sameContent(State other) {
@@ -381,6 +467,7 @@ public final class HubBundles {
             return other != null && address.equals(other.address) && lid == other.lid && product == other.product
                 && model.equals(other.model) && appAlive == other.appAlive && hostOwned == other.hostOwned
                 && sessionGeneration == other.sessionGeneration && Arrays.equals(equalizer, other.equalizer)
+                && Arrays.equals(pending, other.pending)
                 && replaceSystemPopup == other.replaceSystemPopup
                 && scanMode == other.scanMode && started == other.started && control.sameContent(other.control)
                 && BatteryLedgerKt.content(readings).equals(BatteryLedgerKt.content(other.readings));
@@ -404,6 +491,7 @@ public final class HubBundles {
             out.putBoolean("hostOwned", hostOwned);
             out.putLong("sessionGeneration", sessionGeneration);
             if (equalizer != null) out.putIntArray("equalizer", equalizer.clone());
+            out.putIntArray("pending", pending.clone());
             out.putBoolean("replaceSystemPopup", replaceSystemPopup);
             out.putInt("scanMode", scanMode);
             out.putInt("broadcasts", broadcasts);
@@ -418,10 +506,11 @@ public final class HubBundles {
             if (in == null) return EMPTY;
             Control control = Control.from(in.getBundle("control"));
             int[] eq = in.getIntArray("equalizer");
+            int[] pend = in.getIntArray("pending");
             return new State(in.getString("address"), HubBundles.readings(in.getBundle("readings")),
                 in.getInt("lid", LID_UNKNOWN), in.getInt("product", -1), in.getString("model", control.model),
                 control, in.getBoolean("appAlive"), in.getBoolean("hostOwned"), in.getLong("sessionGeneration"),
-                eq, in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
+                eq, pend == null ? new int[0] : pend, in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
                 in.getInt("broadcasts"), in.getInt("trusted"), in.getInt("candidates"), in.getInt("matches"),
                 in.getLong("started"));
         }

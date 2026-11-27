@@ -161,4 +161,22 @@ class ControlCommandsTest {
         assertEquals(false, preserved)
         assertFalse(commands.isCurrent(mode))
     }
+
+    @Test fun offModeRequires0x34AllowingIt() {
+        val offDisallowed = mapOf(0x0d to listOf(2), 0x34 to listOf(2))
+        assertFalse(ControlCommands.isOffModeAllowed(offDisallowed))
+        assertEquals(Admission.Rejected(Rejection.NOT_ALLOWED), commands.enqueue(0x0d, listOf(1), view(offDisallowed)))
+        assertIs<Admission.Accepted>(commands.enqueue(0x0d, listOf(3), view(offDisallowed)))
+
+        val offAllowed = mapOf(0x0d to listOf(2), 0x34 to listOf(1))
+        assertTrue(ControlCommands.isOffModeAllowed(offAllowed))
+        assertTrue(ControlCommands.isOffModeAllowed(mapOf(0x0d to listOf(2))))
+        val commands2 = ControlCommands({ _, values -> values.first() in 1..4 }, object : ControlCommands.Effects {
+            override fun accepted(command: Command) {}
+            override fun completed(command: Command) {}
+            override fun adaptiveSent() {}
+            override fun adaptiveRevoked() {}
+        })
+        assertIs<Admission.Accepted>(commands2.enqueue(0x0d, listOf(1), view(offAllowed)))
+    }
 }

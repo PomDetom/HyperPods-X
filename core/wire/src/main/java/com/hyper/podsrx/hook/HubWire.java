@@ -20,7 +20,7 @@ public final class HubWire {
     public static final String PERMISSION = NativeControlWire.PERMISSION;
     public static final String DESCRIPTOR = APP + ".Hub.v1";
     public static final String CALLBACK_DESCRIPTOR = APP + ".HubCallback.v1";
-    public static final int VERSION = 2;
+    public static final int VERSION = 3;
 
     public static final String EXTRA_CREATED = "created";
     public static final String EXTRA_BINDER = "hub";
@@ -46,13 +46,14 @@ public final class HubWire {
 
     // app -> hub
     public static final int HELLO = 1, PUSH_CONTROL = 2, PUSH_KEYS = 3, REQUEST_POPUP = 4,
-        GET_STATE = 5, GET_DIAGNOSTICS = 6, SET_ALIAS = 7, SET_HOST_MODE = 8, REQUEST_RECONNECT = 9;
+        GET_STATE = 5, GET_DIAGNOSTICS = 6, SET_ALIAS = 7, SET_HOST_MODE = 8, REQUEST_RECONNECT = 9,
+        SUBMIT_CONTROL = 10;
     // REQUEST_POPUP replies with "shown" once the popup is submitted.
     // SET_ALIAS replies with the BluetoothStatusCodes value when available.
     public static final String BLUETOOTH_STATUS = "bluetoothStatus";
     public static final int MAX_ALIAS_LENGTH = 100;
     // hub -> app, oneway
-    public static final int ON_STATE = 101, ON_LID = 102;
+    public static final int ON_STATE = 101, ON_LID = 102, ON_COMMAND_RESULT = 103;
 
     // Reply status, written before the reply Bundle.
     public static final int OK = 0, VERSION_MISMATCH = 1, DENIED = 2, FAILED = 3;
