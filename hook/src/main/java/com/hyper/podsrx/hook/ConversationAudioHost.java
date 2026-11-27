@@ -186,13 +186,51 @@ final class ConversationAudioHost extends Binder {
         cleanupComplete = true;
     }
 
+    static synchronized ConversationAudioHost current() { return installed; }
+
+    void dispatchLocal(int code, Bundle request, java.util.function.Consumer<Bundle> callback) {
+        long hostReceivedAt = SystemClock.elapsedRealtime();
+        if (closed || !ReloadLifecycle.isActive()) {
+            Bundle retired = new Bundle();
+            retired.putBoolean("ok", false);
+            retired.putBoolean("active", false);
+            retired.putBoolean("bridgeRetired", cleanupComplete);
+            retired.putString("status", HookStrings.get(context, R.string.hook_media_bridge_updated));
+            callback.accept(retired);
+            return;
+        }
+        Bundle payload = request == null ? new Bundle() : request;
+        if (!handler.post(() -> {
+            Bundle outgoing;
+            try {
+                outgoing = execute(code, payload);
+            } catch (Exception | LinkageError error) {
+                DiagnosticLog.w(TAG, "Host conversation local request failed", reason(error));
+                outgoing = result(false, HookStrings.get(context, R.string.hook_media_bridge_request_failed)
+                    + reason(error).getClass().getSimpleName());
+            }
+            if (outgoing != null) {
+                outgoing.putLong("hostReceivedAt", hostReceivedAt);
+                outgoing.putLong("hostCompletedAt", SystemClock.elapsedRealtime());
+            }
+            callback.accept(outgoing == null ? new Bundle() : outgoing);
+        })) {
+            callback.accept(result(false, HookStrings.get(context, R.string.hook_media_bridge_updated)));
+        }
+    }
+
     private boolean matches(IBinder token, long requestedSession) {
         return active() && owner.equals(token) && session == requestedSession;
     }
 
     private void checkAddress(String requested) {
-        if (!BluetoothAdapter.checkBluetoothAddress(requested)
-                || !requested.equalsIgnoreCase(preferences.getString("address", ""))) {
+        String prefAddress = preferences.getString("address", "");
+        HubHost hub = HubHost.current();
+        String hubAddress = hub == null ? "" : hub.address();
+        boolean valid = BluetoothAdapter.checkBluetoothAddress(requested)
+            && (requested.equalsIgnoreCase(prefAddress)
+                || (!hubAddress.isEmpty() && requested.equalsIgnoreCase(hubAddress)));
+        if (!valid) {
             throw new SecurityException(HookStrings.get(context, R.string.hook_bound_earbuds_only));
         }
     }

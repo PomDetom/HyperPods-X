@@ -235,6 +235,33 @@ public class HubBundlesTest {
         assertFalse(read.sameContent(changedWear));
     }
 
+    @Test public void conversationSnapshotSurvivesTheTrip() {
+        HubBundles.Conversation conv = new HubBundles.Conversation(
+            true, true, 2, 0, 1, 2, 12L, 3L, 2L, "active", "submitted");
+        HubBundles.Control connected = new HubBundles.Control(true, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x28, new int[] {1}), false, 0L, true, false, false, false, 2);
+        HubBundles.State state = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 7L, null, new int[0], Map.of(), -1,
+            0, 0, HubBundles.EAR_STATUS_READY, conv, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        HubBundles.State read = HubBundles.State.from(parcel(state.toBundle()));
+        assertTrue(read.conversation.active);
+        assertTrue(read.conversation.ducking);
+        assertEquals(2, read.conversation.players);
+        assertEquals(0, read.conversation.audioSource);
+        assertEquals(1, read.conversation.subtype);
+        assertEquals(2, read.conversation.rawStatus);
+        assertEquals(12L, read.conversation.events);
+        assertEquals(3L, read.conversation.starts);
+        assertEquals(2L, read.conversation.ends);
+        assertEquals("active", read.conversation.mediaPhase);
+        assertEquals("submitted", read.conversation.mediaStatus);
+
+        HubBundles.State idle = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 7L, null, new int[0], Map.of(), -1,
+            0, 0, HubBundles.EAR_STATUS_READY, HubBundles.Conversation.IDLE, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(read.sameContent(idle));
+    }
+
     @Test public void helloCarriesTheCallbackBinder() {
         Binder callback = new Binder();
         HubBundles.Hello read = HubBundles.Hello.from(parcel(

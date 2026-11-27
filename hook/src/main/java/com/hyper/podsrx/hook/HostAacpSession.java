@@ -60,6 +60,8 @@ final class HostAacpSession {
         void onBatteries(long generation, List<Battery> values);
         void onKeys(long generation, String address, Map<Integer, byte[]> keys);
         void onWearing(long generation, String address, Event.Wearing wearing);
+        void onConversation(long generation, String address, Event.Conversation conversation);
+        void onAudioSource(long generation, int state);
         void onCommandResult(HubBundles.CommandResult result);
         void onDisconnected(long generation);
         void onBondLost(long generation, String address);
@@ -847,8 +849,11 @@ final class HostAacpSession {
                         emitSnapshot(gen);
                     } else if (event instanceof Event.Keys keys) {
                         listener.onKeys(gen, target, keys.getValues());
+                    } else if (event instanceof Event.Conversation conv) {
+                        listener.onConversation(gen, target, conv);
                     } else if (event instanceof Event.AudioSource src) {
                         DiagnosticLog.i(TAG, "Host AACP audio source: " + src.getState());
+                        listener.onAudioSource(gen, src.getState());
                     } else if (event instanceof Event.CardStatus card) {
                         String flags = card.getFlags().toString();
                         if (!flags.equals(lastCardFlags)) {

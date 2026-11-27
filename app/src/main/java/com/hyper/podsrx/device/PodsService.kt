@@ -68,6 +68,7 @@ class PodsService: Service() {
             val service = instance ?: return
             if (enabled) {
                 service.earDetection.setSuspendedByHost(true)
+                service.conversation.setSuspendedByHost(true)
                 service.control.setSuspendedByHost(true)
                 service.hubClient.setEarAutomation(DeviceRepository.state.value.earAutomation)
                 service.hubClient.setHostMode(true)
@@ -75,6 +76,7 @@ class PodsService: Service() {
                 service.hubClient.setHostMode(false) {
                     service.control.setSuspendedByHost(false)
                     service.earDetection.setSuspendedByHost(false)
+                    service.conversation.setSuspendedByHost(false)
                 }
             }
         }
@@ -201,6 +203,7 @@ class PodsService: Service() {
         if (DeviceRepository.state.value.hostAacpEnabled) {
             control.setSuspendedByHost(true)
             earDetection.setSuspendedByHost(true)
+            conversation.setSuspendedByHost(true)
         }
         spatial=SpatialAudio(this,write={packet->control.write(packet)},restartControl={control.restartForReadback()})
         spatial.start()

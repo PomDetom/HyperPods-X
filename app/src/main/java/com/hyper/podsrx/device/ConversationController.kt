@@ -77,6 +77,7 @@ class ConversationController(context: Context) {
     private val policy = ConversationPolicy()
     private val epoch = AtomicLong()
     @Volatile private var live = false
+    @Volatile private var suspendedByHost = false
     private var closed = false
     private var wear: Event.Wearing? = null
     private var localOffRequested = preferences.getBoolean("conversationOffRequested", false)
@@ -107,11 +108,31 @@ class ConversationController(context: Context) {
         runCatching { audio.registerAudioDeviceCallback(devices, handler); devicesRegistered = true }
     }
 
+    fun setSuspendedByHost(suspended: Boolean) {
+        if (suspendedByHost == suspended) return
+        suspendedByHost = suspended
+        if (suspended) {
+            live = false
+            epoch.incrementAndGet()
+            onMain {
+                wear = null
+                blockedUntilEnd = false
+                handler.removeCallbacks(check)
+                if (mediaPhase == MediaPhase.STARTING || mediaPhase == MediaPhase.ACTIVE) {
+                    release(text(R.string.waiting_control_connection))
+                } else {
+                    policy.cancel()
+                }
+            }
+        }
+    }
+
     fun connected() {
+        if (suspendedByHost) return
         val session = epoch.incrementAndGet()
         live = true
         onMain {
-            if (session != epoch.get()) return@onMain
+            if (suspendedByHost || session != epoch.get()) return@onMain
             release(text(R.string.waiting_earbud_status))
             wear = null
             blockedUntilEnd = false
@@ -121,10 +142,11 @@ class ConversationController(context: Context) {
     }
 
     fun disconnected() {
+        if (suspendedByHost) return
         live = false
         val session = epoch.incrementAndGet()
         onMain {
-            if (session != epoch.get()) return@onMain
+            if (suspendedByHost || session != epoch.get()) return@onMain
             wear = null
             blockedUntilEnd = false
             release(text(R.string.waiting_control_connection))
@@ -132,6 +154,7 @@ class ConversationController(context: Context) {
     }
 
     fun requested(value: Int) = onMain {
+        if (suspendedByHost) return@onMain
         localOffRequested = value != 1
         preferences.edit().putBoolean("conversationOffRequested", localOffRequested).apply()
         blockedUntilEnd = false
@@ -141,6 +164,7 @@ class ConversationController(context: Context) {
     fun configured() = forSession { refresh() }
 
     fun wearing(event: Event.Wearing) = forSession {
+        if (suspendedByHost) return@forSession
         val removed = event.inEarCount < (wear?.inEarCount ?: event.inEarCount)
         wear = event
         if (removed && policy.active) {
@@ -151,6 +175,7 @@ class ConversationController(context: Context) {
     }
 
     fun event(event: Event.Conversation) {
+        if (suspendedByHost) return
         val receivedAt = SystemClock.elapsedRealtime()
         forSession {
         val now = SystemClock.elapsedRealtime()
@@ -301,7 +326,7 @@ class ConversationController(context: Context) {
     }
 
     private fun refresh() {
-        if (closed) return
+        if (closed || suspendedByHost) return
         if (policy.active && !playbackStopObserved && !audio.isMusicActive) {
             playbackStopObserved = true
             update { it.copy(playbackStopsWhileHeld = it.playbackStopsWhileHeld + 1) }
@@ -388,7 +413,7 @@ class ConversationController(context: Context) {
 
     private fun update(change: (ConversationState) -> ConversationState) {
         // An old service's asynchronous callback must not overwrite its replacement controller.
-        if (!closed) DeviceRepository.update { it.copy(conversation = change(it.conversation)) }
+        if (!closed && !suspendedByHost) DeviceRepository.update { it.copy(conversation = change(it.conversation)) }
     }
 
     private fun save(now: Long, force: Boolean = false) {

@@ -268,6 +268,13 @@ object DeviceRepository {
                     HubBundles.EAR_STATUS_READY -> text(R.string.ear_detection_ready)
                     else -> text(R.string.waiting_control_connection)
                 }
+                val conv = h.conversation
+                val convDescription = when {
+                    conv.ducking -> text(R.string.speaking)
+                    conv.active -> text(R.string.speaking_wait_controllable_media)
+                    c.connected -> text(R.string.conversation_wait_real_event)
+                    else -> text(R.string.waiting_control_connection)
+                }
                 base.copy(
                     connected = c.connected,
                     model = h.model.ifBlank { c.model.ifBlank { s.model } },
@@ -280,6 +287,21 @@ object DeviceRepository {
                     controlRefreshUntil = if (keepState) c.refreshUntil else 0L,
                     wearing = if (c.connected) wear else null,
                     earDetectionStatus = hostEarStatus,
+                    conversation = s.conversation.copy(
+                        description = convDescription,
+                        mode = "tracks",
+                        active = conv.active,
+                        ducking = conv.ducking,
+                        players = conv.players,
+                        audioSource = conv.audioSource,
+                        subtype = conv.subtype,
+                        rawStatus = conv.rawStatus,
+                        events = conv.events,
+                        starts = conv.starts,
+                        ends = conv.ends,
+                        mediaPhase = conv.mediaPhase,
+                        mediaStatus = conv.mediaStatus,
+                    ),
                     status = when {
                         c.connected -> text(R.string.earbud_control_connected)
                         refreshing -> text(R.string.reading_settings)
@@ -289,7 +311,8 @@ object DeviceRepository {
             } else if (!h.hostOwned && s.hub?.hostOwned == true) {
                 base.copy(connected = false, controls = emptyMap(), equalizer = null, pending = emptySet(),
                     adaptiveTarget = null, controlRefreshUntil = 0L, wearing = null,
-                    earDetectionStatus = text(R.string.waiting_control_connection))
+                    earDetectionStatus = text(R.string.waiting_control_connection),
+                    conversation = ConversationState())
             } else {
                 base
             }

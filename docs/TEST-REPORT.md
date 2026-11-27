@@ -4,6 +4,25 @@
 
 ---
 
+## AACP 宿主迁移第七阶段：对话感知（2026-11-27）
+
+| 项目 | 详情 |
+| --- | --- |
+| 分支 | `dev/aacp-host-migration` |
+| 构建号 | `versionCode=59` (`deviceTest`) |
+| 门禁 | `:core:protocol:test` (135/135)、`:core:wire:testDebugUnitTest` (18/18)、`:app:testDebugUnitTest` (111/111)、`:hook:compileDebugJavaWithJavac`、`:app:assembleDeviceTest` 通过 |
+
+### 已实现与验证
+- **协议与状态镜像**：`HubWire` 升级至 `VERSION = 6`，新增 `HubBundles.Conversation`（`enabled` / `speaking` / `ducked` / `gain` / `restoreGain` / `stage`）及 `State.conversation`，覆盖 `HubBundlesTest.conversationSnapshotSurvivesTheTrip`。
+- **宿主对话感知与压低策略**：新增 `HostConversation`，复用 `core/protocol` 的 `ConversationPolicy` 在 `com.android.bluetooth` 内处理说话检测（`onConversation`）与音源/路由切换（`onAudioSource`），通过 `ConversationAudioHost.dispatchLocal` 直接调用宿主机本地 `AudioManager` 执行平滑压低与恢复。
+- **App 侧互斥与状态同步**：`ConversationController` 新增 `setSuspendedByHost`，宿主接管期间挂起 App 本地 AACP 对话压低监听与计时任务，由 `DeviceRepository` 直接投影 `HubBundles.Conversation` 至 UI。
+- **真机安装**：已在测试设备 `290ff5f5` 上安装 `versionCode=59` 验证包。
+
+### 已知限制
+- **真机发声压低实测**：当前测试环境不便实测说话语音触发，说话触发压低、持续说话顺延，以及闭麦超时/摘耳/路由切出/来电/断连/LSPosed 重载后音量恢复待真机听音回归验证。
+
+---
+
 ## AACP 宿主迁移第六阶段：自动入耳检测（2026-11-27）
 
 按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第六阶段在 `com.xiaomi.bluetooth` 宿主接管自动入耳检测，在 App 进程停止时执行摘耳暂停与戴回续播。

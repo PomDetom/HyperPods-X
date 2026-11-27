@@ -73,6 +73,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private final CaseThrottle caseThrottle = new CaseThrottle(CaseThrottle.REFRESH_MS);
     private final HostAacpSession hostSession;
     private final HostEarDetection earDetection;
+    private final HostConversation hostConversation;
     private final long started = SystemClock.elapsedRealtime();
     /** Hook results by process, from {@link Compatibility}. */
     private final java.util.concurrent.ConcurrentHashMap<String, Bundle> capabilities = new java.util.concurrent.ConcurrentHashMap<>();
@@ -100,6 +101,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private int wearPrimary = -1;
     private int wearSecondary = -1;
     private int earDetectionStatus = HubBundles.EAR_STATUS_WAITING_CONNECTION;
+    private HubBundles.Conversation conversation = HubBundles.Conversation.IDLE;
     private IBinder callback;
     private IBinder.DeathRecipient death;
     private PendingIntent popupCredential, controlTarget;
@@ -168,6 +170,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         host.hostSession.start();
         host.sessionGeneration = host.hostSession.configure(host.hostOwned, host.address);
         host.earDetection.configure(host.hostOwned, host.earAutomation, host.address);
+        host.hostConversation.configure(host.hostOwned, host.address);
         host.sight();
         host.publish();
         host.announceReady();
@@ -201,6 +204,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         notifier = new BatteryNotifier(context);
         alerts = notifier.restore(address);
         earDetection = new HostEarDetection(context, this::onHostEarStatusChanged);
+        hostConversation = new HostConversation(context, this::onHostConversationChanged);
         hostSession = new HostAacpSession(context, new HostAacpSession.Listener() {
             @Override public void onConnected(long generation, boolean audioRoute, boolean wasReadback) {
                 HubHost.this.onHostConnected(generation, audioRoute, wasReadback);
@@ -221,6 +225,12 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             }
             @Override public void onWearing(long generation, String devAddress, Event.Wearing wearing) {
                 HubHost.this.onHostWearing(generation, devAddress, wearing);
+            }
+            @Override public void onConversation(long generation, String devAddress, Event.Conversation conv) {
+                HubHost.this.onHostConversation(generation, devAddress, conv);
+            }
+            @Override public void onAudioSource(long generation, int source) {
+                HubHost.this.onHostAudioSource(generation, source);
             }
             @Override public void onCommandResult(HubBundles.CommandResult result) {
                 HubHost.this.onHostCommandResult(result);
@@ -310,6 +320,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         unlinkCallback();
         earDetection.close();
+        hostConversation.close();
         hostSession.close();
         scan.close();
         lid.close();
@@ -554,7 +565,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             next = new HubBundles.State(address, ledger.getReadings(), lidState, model, effectiveModel,
                 control, callback != null, hostOwned, sessionGeneration, equalizer, pendingControls,
                 pendingValues, adaptiveTarget, wearPrimary, wearSecondary, earDetectionStatus,
-                replace, scan.mode(),
+                conversation, replace, scan.mode(),
                 parser.broadcasts, parser.trusted, parser.candidates, parser.matches, started);
             state = next;
         }
@@ -640,6 +651,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         adaptiveTarget = -1;
         wearPrimary = -1;
         wearSecondary = -1;
+        conversation = HubBundles.Conversation.IDLE;
     }
 
     private void bind(String next) {
@@ -652,6 +664,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         adaptiveTarget = -1;
         wearPrimary = -1;
         wearSecondary = -1;
+        conversation = HubBundles.Conversation.IDLE;
         keys.forgetUnless(next);
         ledger.clear();
         alerts = notifier.restore(next);
@@ -680,6 +693,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             }
         }
         earDetection.onConnected(bound, wasReadback);
+        hostConversation.onConnected(bound, wasReadback);
         sight();
         publish();
         scan.refresh();
@@ -689,6 +703,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             Map<Integer, int[]> controls, int[] eq, int[] pending, Map<Integer, Integer> pendingVals,
             int adaptive, long refreshUntil, int nextWearPrimary, int nextWearSecondary,
             int wearCount, boolean audioRoute) {
+        int val28 = -1;
+        boolean pending28;
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             if (model != null && !model.isEmpty()) confirmedModel = model;
@@ -703,10 +719,14 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             adaptiveTarget = adaptive >= 0 && adaptive <= 100 ? adaptive : -1;
             wearPrimary = nextWearPrimary;
             wearSecondary = nextWearSecondary;
+            int[] arr28 = controls == null ? null : controls.get(0x28);
+            if (arr28 != null && arr28.length > 0) val28 = arr28[0];
+            pending28 = containsPending(pendingControls, 0x28);
             control = new HubBundles.Control(connected, resolvedModel, resolvedName, resolvedFirmware,
                 control.batteries, controls, containsPending(pendingControls, 0x0d), refreshUntil,
                 audioRoute, false, false, false, wearCount);
         }
+        hostConversation.onControl28Changed(val28, pending28);
         publish();
     }
 
@@ -719,6 +739,31 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             wearSecondary = wearing.getSecondary().getWire();
         }
         earDetection.onWearing(wearing, devAddress);
+        hostConversation.onWearing(wearing, devAddress);
+        publish();
+    }
+
+    private void onHostConversation(long generation, String devAddress, Event.Conversation conv) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration || !devAddress.equalsIgnoreCase(address)) {
+                return;
+            }
+        }
+        hostConversation.onEvent(conv, devAddress);
+    }
+
+    private void onHostAudioSource(long generation, int source) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration) return;
+        }
+        hostConversation.onAudioSource(source);
+    }
+
+    private void onHostConversationChanged(HubBundles.Conversation snapshot) {
+        synchronized (this) {
+            if (closed || conversation.sameContent(snapshot)) return;
+            conversation = snapshot == null ? HubBundles.Conversation.IDLE : snapshot;
+        }
         publish();
     }
 
@@ -781,6 +826,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             loseControl();
         }
         earDetection.onDisconnected();
+        hostConversation.onDisconnected();
         sight();
         publish();
         scan.refresh();
@@ -802,6 +848,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             bound = address;
         }
         earDetection.configure(owned, earAuto, bound);
+        hostConversation.configure(owned, bound);
         DiagnosticLog.i(TAG, "Host cleared state after headset unbonded");
         sight();
         publish();
@@ -951,6 +998,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             bound = address;
         }
         earDetection.configure(owned, earAuto, bound);
+        hostConversation.configure(owned, bound);
         sight();
         publish();
         scan.refresh();
@@ -1007,6 +1055,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             bound = address;
         }
         earDetection.configure(owned, earAuto, bound);
+        hostConversation.configure(owned, bound);
         sight();
         publish();
         scan.refresh();

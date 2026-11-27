@@ -395,6 +395,82 @@ public final class HubBundles {
         return out;
     }
 
+    /** Host-owned conversation awareness state projected in {@link State}. */
+    public static final class Conversation {
+        public final boolean active;
+        public final boolean ducking;
+        public final int players;
+        public final int audioSource;
+        public final int subtype;
+        public final int rawStatus;
+        public final long events;
+        public final long starts;
+        public final long ends;
+        public final String mediaPhase;
+        public final String mediaStatus;
+
+        public static final Conversation IDLE = new Conversation(
+            false, false, 0, -1, -1, -1, 0L, 0L, 0L, "idle", "");
+
+        public Conversation(boolean active, boolean ducking, int players, int audioSource,
+                int subtype, int rawStatus, long events, long starts, long ends,
+                String mediaPhase, String mediaStatus) {
+            this.active = active;
+            this.ducking = ducking;
+            this.players = Math.max(0, players);
+            this.audioSource = audioSource;
+            this.subtype = subtype;
+            this.rawStatus = rawStatus;
+            this.events = Math.max(0L, events);
+            this.starts = Math.max(0L, starts);
+            this.ends = Math.max(0L, ends);
+            this.mediaPhase = mediaPhase == null || mediaPhase.isEmpty() ? "idle" : mediaPhase;
+            this.mediaStatus = mediaStatus == null ? "" : mediaStatus;
+        }
+
+        public boolean sameContent(Conversation other) {
+            if (other == this) return true;
+            return other != null && active == other.active && ducking == other.ducking
+                && players == other.players && audioSource == other.audioSource
+                && subtype == other.subtype && rawStatus == other.rawStatus
+                && events == other.events && starts == other.starts && ends == other.ends
+                && mediaPhase.equals(other.mediaPhase) && mediaStatus.equals(other.mediaStatus);
+        }
+
+        public Bundle toBundle() {
+            Bundle out = new Bundle();
+            out.putBoolean("active", active);
+            out.putBoolean("ducking", ducking);
+            out.putInt("players", players);
+            out.putInt("audioSource", audioSource);
+            out.putInt("subtype", subtype);
+            out.putInt("rawStatus", rawStatus);
+            out.putLong("events", events);
+            out.putLong("starts", starts);
+            out.putLong("ends", ends);
+            out.putString("mediaPhase", mediaPhase);
+            out.putString("mediaStatus", mediaStatus);
+            return out;
+        }
+
+        public static Conversation from(Bundle in) {
+            if (in == null) return IDLE;
+            return new Conversation(
+                in.getBoolean("active"),
+                in.getBoolean("ducking"),
+                in.getInt("players", 0),
+                in.getInt("audioSource", -1),
+                in.getInt("subtype", -1),
+                in.getInt("rawStatus", -1),
+                in.getLong("events", 0L),
+                in.getLong("starts", 0L),
+                in.getLong("ends", 0L),
+                in.getString("mediaPhase", "idle"),
+                in.getString("mediaStatus", "")
+            );
+        }
+    }
+
     /**
      * The hub's one live state: ON_STATE, GET_STATE and the provider snapshot. Built once per change
      * and never mutated, so the provider's binder threads can read it without a lock.
@@ -426,6 +502,8 @@ public final class HubBundles {
         public final int wearPrimary, wearSecondary;
         /** Host-evaluated ear detection status ({@code EAR_STATUS_*}). */
         public final int earDetectionStatus;
+        /** Host-managed conversation awareness state. */
+        public final Conversation conversation;
         /** The hub owns the bound headset's popup in place of the ROM's. */
         public final boolean replaceSystemPopup;
         public final int scanMode;
@@ -480,6 +558,17 @@ public final class HubBundles {
                 int wearPrimary, int wearSecondary, int earDetectionStatus,
                 boolean replaceSystemPopup, int scanMode,
                 int broadcasts, int trusted, int candidates, int matches, long started) {
+            this(address, readings, lid, product, model, control, appAlive, hostOwned, sessionGeneration,
+                equalizer, pending, pendingValues, adaptiveTarget, wearPrimary, wearSecondary, earDetectionStatus,
+                Conversation.IDLE, replaceSystemPopup, scanMode, broadcasts, trusted, candidates, matches, started);
+        }
+
+        public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
+                Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
+                int[] pending, Map<Integer, Integer> pendingValues, int adaptiveTarget,
+                int wearPrimary, int wearSecondary, int earDetectionStatus, Conversation conversation,
+                boolean replaceSystemPopup, int scanMode,
+                int broadcasts, int trusted, int candidates, int matches, long started) {
             this.address = address == null ? "" : address;
             this.readings = Collections.unmodifiableMap(new LinkedHashMap<>(readings));
             this.lid = lid;
@@ -499,6 +588,7 @@ public final class HubBundles {
             this.wearSecondary = wearSecondary >= 0 && wearSecondary <= 3 ? wearSecondary : -1;
             this.earDetectionStatus = earDetectionStatus >= EAR_STATUS_DISABLED && earDetectionStatus <= EAR_STATUS_READY
                 ? earDetectionStatus : EAR_STATUS_WAITING_CONNECTION;
+            this.conversation = conversation == null ? Conversation.IDLE : conversation;
             this.replaceSystemPopup = replaceSystemPopup;
             this.scanMode = scanMode;
             this.broadcasts = broadcasts;
@@ -510,7 +600,7 @@ public final class HubBundles {
 
         public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1, "",
             Control.DISCONNECTED, false, false, 0L, null, new int[0], Collections.emptyMap(), -1,
-            -1, -1, EAR_STATUS_WAITING_CONNECTION, false, SCAN_OFF, 0, 0, 0, 0, 0);
+            -1, -1, EAR_STATUS_WAITING_CONNECTION, Conversation.IDLE, false, SCAN_OFF, 0, 0, 0, 0, 0);
 
         /** Equal but for reading refresh times, which consumers need not hear about. */
         public boolean sameContent(State other) {
@@ -522,6 +612,7 @@ public final class HubBundles {
                 && adaptiveTarget == other.adaptiveTarget
                 && wearPrimary == other.wearPrimary && wearSecondary == other.wearSecondary
                 && earDetectionStatus == other.earDetectionStatus
+                && conversation.sameContent(other.conversation)
                 && replaceSystemPopup == other.replaceSystemPopup
                 && scanMode == other.scanMode && started == other.started && control.sameContent(other.control)
                 && BatteryLedgerKt.content(readings).equals(BatteryLedgerKt.content(other.readings));
@@ -557,6 +648,7 @@ public final class HubBundles {
             out.putInt("wearPrimary", wearPrimary);
             out.putInt("wearSecondary", wearSecondary);
             out.putInt("earDetectionStatus", earDetectionStatus);
+            out.putBundle("conversation", conversation.toBundle());
             out.putBoolean("replaceSystemPopup", replaceSystemPopup);
             out.putInt("scanMode", scanMode);
             out.putInt("broadcasts", broadcasts);
@@ -586,6 +678,7 @@ public final class HubBundles {
                 eq, pend == null ? new int[0] : pend, pendingValues, in.getInt("adaptiveTarget", -1),
                 in.getInt("wearPrimary", -1), in.getInt("wearSecondary", -1),
                 in.getInt("earDetectionStatus", EAR_STATUS_WAITING_CONNECTION),
+                Conversation.from(in.getBundle("conversation")),
                 in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
                 in.getInt("broadcasts"), in.getInt("trusted"), in.getInt("candidates"), in.getInt("matches"),
                 in.getLong("started"));
