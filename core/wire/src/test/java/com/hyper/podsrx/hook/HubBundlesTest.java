@@ -114,6 +114,29 @@ public class HubBundlesTest {
         assertFalse(offline.sameContent(unknown));
     }
 
+    @Test public void hostModeAndHostOwnedStateSurviveTheTrip() {
+        HubBundles.HostMode mode = HubBundles.HostMode.from(parcel(new HubBundles.HostMode(true, "AA:BB:CC:DD:EE:FF").toBundle()));
+        assertTrue(mode.enabled);
+        assertEquals("AA:BB:CC:DD:EE:FF", mode.address);
+
+        HubBundles.Control connected = new HubBundles.Control(true, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x0d, new int[] {2}), false, 0L, true, false, false, false, 2);
+        HubBundles.State hostState = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 7L, new int[] {1, 50, 50, 50},
+            true, HubBundles.SCAN_LIVE, 2, 2, 2, 2, 99L);
+        HubBundles.State read = HubBundles.State.from(parcel(hostState.toBundle()));
+        assertTrue(read.hostOwned);
+        assertFalse(read.appAlive);
+        assertTrue(read.controlAlive());
+        assertEquals(7L, read.sessionGeneration);
+        assertArrayEquals(new int[] {1, 50, 50, 50}, read.equalizer);
+
+        HubBundles.State nextGen = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 8L, new int[] {1, 50, 50, 50},
+            true, HubBundles.SCAN_LIVE, 2, 2, 2, 2, 99L);
+        assertFalse(read.sameContent(nextGen));
+    }
+
     @Test public void helloCarriesTheCallbackBinder() {
         Binder callback = new Binder();
         HubBundles.Hello read = HubBundles.Hello.from(parcel(

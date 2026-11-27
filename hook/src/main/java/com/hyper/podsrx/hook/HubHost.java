@@ -33,6 +33,8 @@ import com.hyper.podsrx.protocol.CaseThrottle;
 import com.hyper.podsrx.protocol.Proximity;
 import com.hyper.podsrx.protocol.Reading;
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -68,6 +70,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private final WidgetDriver widget;
     private final BatteryNotifier notifier;
     private final CaseThrottle caseThrottle = new CaseThrottle(CaseThrottle.REFRESH_MS);
+    private final HostAacpSession hostSession;
     private final long started = SystemClock.elapsedRealtime();
     /** Hook results by process, from {@link Compatibility}. */
     private final java.util.concurrent.ConcurrentHashMap<String, Bundle> capabilities = new java.util.concurrent.ConcurrentHashMap<>();
@@ -84,6 +87,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private volatile String address;
     private String confirmedModel = "";
     private int product = -1;
+    private boolean hostOwned;
+    private long sessionGeneration;
+    private int[] equalizer;
     private IBinder callback;
     private IBinder.DeathRecipient death;
     private PendingIntent popupCredential, controlTarget;
@@ -125,7 +131,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         };
         context.registerReceiver(host.capabilityReceiver, new IntentFilter(HubWire.CAPABILITIES), null, host.main, Context.RECEIVER_EXPORTED);
         hookProvider(module, context.getClassLoader());
-        try { hookAirCore(module, context.getClassLoader()); Compatibility.installed("ROM AACP channel guard"); }
+        try { AirCoreGuard.install(module, context.getClassLoader(), host::shouldSuppressRomAacp); Compatibility.installed("ROM AACP channel guard"); }
         catch (Exception | LinkageError error) {
             Compatibility.failed("ROM AACP channel guard", error);
             DiagnosticLog.w(TAG, "ROM AACP channel guard unavailable", error);
@@ -133,6 +139,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         instance = host;
         host.widget.start();
         host.scan.start();
+        host.hostSession.start();
+        host.sessionGeneration = host.hostSession.configure(host.hostOwned, host.address);
         host.sight();
         host.publish();
         host.announceReady();
@@ -157,11 +165,33 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         if (address.isEmpty()) address = keys.address();
         if (!address.isEmpty() && address.equalsIgnoreCase(preferences.getString("address", ""))) {
             confirmedModel = nonNull(preferences.getString("panel_model", ""));
+            hostOwned = preferences.getBoolean("host_aacp_enabled", false);
         }
         scan = new ScanEngine(context, this);
         widget = new WidgetDriver(context);
         notifier = new BatteryNotifier(context);
         alerts = notifier.restore(address);
+        hostSession = new HostAacpSession(context, new HostAacpSession.Listener() {
+            @Override public void onConnected(long generation, boolean audioRoute) {
+                HubHost.this.onHostConnected(generation, audioRoute);
+            }
+            @Override public void onSnapshot(long generation, String model, String name, String firmware,
+                    Map<Integer, int[]> controls, int[] eq, int wearCount, boolean audioRoute) {
+                HubHost.this.onHostSnapshot(generation, model, name, firmware, controls, eq, wearCount, audioRoute);
+            }
+            @Override public void onBatteries(long generation, List<Battery> values) {
+                HubHost.this.onHostBatteries(generation, values);
+            }
+            @Override public void onKeys(long generation, String devAddress, Map<Integer, byte[]> pushedKeys) {
+                HubHost.this.onHostKeys(generation, devAddress, pushedKeys);
+            }
+            @Override public void onDisconnected(long generation) {
+                HubHost.this.onHostDisconnected(generation);
+            }
+            @Override public void onBondLost(long generation, String devAddress) {
+                HubHost.this.onHostBondLost(generation, devAddress);
+            }
+        });
         attachInterface(null, HubWire.DESCRIPTOR);
     }
 
@@ -181,7 +211,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     @Override public synchronized boolean controlConnected() {
-        return callback != null && control.connected;
+        return (hostOwned || callback != null) && control.connected;
     }
 
     @Override public String address() { return address; }
@@ -204,29 +234,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         });
     }
 
-    /**
-     * The ROM opens its own AACP channel 2 s after HFP connects for headsets its cloud list
-     * supports, Pro 3 among them. The headset reports its settings only to the channel opened last,
-     * so that channel starved the app's, at once or in the middle of a session. While the app is
-     * alive the bound headset is its alone; without the app the ROM keeps its own controls.
-     */
-    private static void hookAirCore(HyperPodsModule module, ClassLoader loader) throws Exception {
-        Class<?> storage = Class.forName("com.xiaomi.bluetooth.modules.airlibrary.db.AirLocalStorage", false, loader);
-        Method support = storage.getDeclaredMethod("isFeatureSupport", Context.class, BluetoothDevice.class, String.class);
-        module.hook(support).intercept(chain -> {
-            if (!ReloadLifecycle.isActive() || !"ConnectL2cap".equals(chain.getArg(2))) return chain.proceed();
-            try {
-                HubHost hub = instance;
-                BluetoothDevice device = (BluetoothDevice) chain.getArg(1);
-                if (hub != null && device != null && device.getAddress().equalsIgnoreCase(hub.address) && hub.state.appAlive) {
-                    DiagnosticLog.i(TAG, "Kept the ROM's AACP channel off the app's headset");
-                    return false;
-                }
-            } catch (Throwable error) {
-                DiagnosticLog.w(TAG, "ROM AACP channel guard skipped", error);
-            }
-            return chain.proceed();
-        });
+    private synchronized boolean shouldSuppressRomAacp(BluetoothDevice device) {
+        return device != null && device.getAddress().equalsIgnoreCase(address) && (hostOwned || state.appAlive);
     }
 
     private boolean mayRead(int uid) {
@@ -245,6 +254,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         receiver = null;
         capabilityReceiver = null;
         unlinkCallback();
+        hostSession.close();
         scan.close();
         lid.close();
         widget.close();
@@ -357,6 +367,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     @Override public void confirmed() {
+        boolean owned;
+        synchronized (this) { owned = hostOwned; }
+        if (owned) hostSession.requestReconnect();
         // The app reconnects its control channel if it has none.
         callApp(HubWire.ON_LID, HubBundles.lid(HubBundles.LID_EVENT_CONFIRMED, HubBundles.LID_POPUP_SILENT));
     }
@@ -483,8 +496,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 : (address.equalsIgnoreCase(preferences.getString("address", ""))
                     ? nonNull(preferences.getString("panel_model", "")) : "");
             next = new HubBundles.State(address, ledger.getReadings(), lidState, model, effectiveModel,
-                control, callback != null, replace, scan.mode(), parser.broadcasts, parser.trusted,
-                parser.candidates, parser.matches, started);
+                control, callback != null, hostOwned, sessionGeneration, equalizer, replace, scan.mode(),
+                parser.broadcasts, parser.trusted, parser.candidates, parser.matches, started);
             state = next;
         }
         if (Looper.myLooper() == Looper.getMainLooper()) scheduleNotify();
@@ -551,7 +564,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         synchronized (this) {
             if (closed || callback != dead) return;
             unlinkCallback();
-            loseControl();
+            if (!hostOwned) loseControl();
         }
         DiagnosticLog.i(TAG, "App left the hub");
         sight();
@@ -563,17 +576,103 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private void loseControl() {
         if (control.connected) controlLostAt = SystemClock.elapsedRealtime();
         control = HubBundles.Control.DISCONNECTED;
+        equalizer = null;
     }
 
     private void bind(String next) {
         if (next == null || next.isEmpty() || next.equalsIgnoreCase(address)) return;
         address = next;
         confirmedModel = "";
+        equalizer = null;
         keys.forgetUnless(next);
         ledger.clear();
         alerts = notifier.restore(next);
         product = -1;
+        sessionGeneration = hostSession.configure(hostOwned, address);
         DiagnosticLog.i(TAG, "Hub bound to a new headset");
+    }
+
+    private void onHostConnected(long generation, boolean audioRoute) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration) return;
+            control = new HubBundles.Control(true, confirmedModel, "", "", Collections.emptyList(),
+                Collections.emptyMap(), false, 0L, audioRoute, false, false, false, -1);
+            equalizer = null;
+        }
+        sight();
+        publish();
+        scan.refresh();
+    }
+
+    private void onHostSnapshot(long generation, String model, String name, String firmware,
+            Map<Integer, int[]> controls, int[] eq, int wearCount, boolean audioRoute) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration) return;
+            if (model != null && !model.isEmpty()) confirmedModel = model;
+            String resolvedModel = !nonNull(model).isEmpty() ? model : confirmedModel;
+            String resolvedName = !nonNull(name).isEmpty() ? name : control.name;
+            String resolvedFirmware = !nonNull(firmware).isEmpty() ? firmware : control.firmware;
+            equalizer = eq == null ? null : eq.clone();
+            control = new HubBundles.Control(true, resolvedModel, resolvedName, resolvedFirmware,
+                control.batteries, controls, false, 0L, audioRoute, false, false, false, wearCount);
+        }
+        publish();
+    }
+
+    private void onHostBatteries(long generation, List<Battery> values) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration) return;
+            control = new HubBundles.Control(control.connected, control.model, control.name, control.firmware,
+                values, control.controls, control.ancPending, control.refreshUntil, control.audioRoute,
+                control.spatialEnabled, control.spatialAvailable, control.spatialPending, control.wearCount);
+            ledger.apply(values, true, true, SystemClock.elapsedRealtime());
+        }
+        sight();
+        alert();
+        publish();
+        scan.refresh();
+    }
+
+    private void onHostKeys(long generation, String devAddress, Map<Integer, byte[]> pushedKeys) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration || !devAddress.equalsIgnoreCase(address)) return;
+            try {
+                byte[] irk = pushedKeys.get(KeyVault.IRK);
+                byte[] enc = pushedKeys.get(KeyVault.ENC);
+                if (irk != null) keys.put(address, KeyVault.IRK, irk);
+                if (enc != null) keys.put(address, KeyVault.ENC, enc);
+            } catch (Exception error) {
+                DiagnosticLog.w(TAG, "Host key storage failed", error);
+                return;
+            }
+        }
+        publish();
+        scan.refresh();
+    }
+
+    private void onHostDisconnected(long generation) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration) return;
+            loseControl();
+        }
+        sight();
+        publish();
+        scan.refresh();
+    }
+
+    private void onHostBondLost(long generation, String devAddress) {
+        synchronized (this) {
+            if (closed || !devAddress.equalsIgnoreCase(address)) return;
+            confirmedModel = "";
+            keys.forgetUnless("");
+            ledger.clear();
+            loseControl();
+            sessionGeneration = hostSession.configure(hostOwned, address);
+        }
+        DiagnosticLog.i(TAG, "Host cleared state after headset unbonded");
+        sight();
+        publish();
+        scan.refresh();
     }
 
     @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
@@ -608,6 +707,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 HubBundles.Control next = HubBundles.Control.from(request);
                 synchronized (this) {
                     if (callback == null) return HubWire.DENIED;
+                    if (hostOwned) return HubWire.OK;
                     if (control.connected && !next.connected) controlLostAt = SystemClock.elapsedRealtime();
                     control = next;
                     if (!next.model.isEmpty()) confirmedModel = next.model;
@@ -637,6 +737,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             case HubWire.GET_DIAGNOSTICS:
                 response.putInt("scanMode", state.scanMode);
                 response.putInt("scanStarts", scan.starts());
+                response.putBoolean("hostOwned", state.hostOwned);
+                response.putLong("sessionGeneration", state.sessionGeneration);
+                response.putBoolean("hostConnected", state.hostOwned && state.control.connected);
                 Bundle reports = new Bundle();
                 for (java.util.Map.Entry<String, Bundle> entry : capabilities.entrySet()) reports.putBundle(entry.getKey(), entry.getValue());
                 response.putBundle("capabilities", reports);
@@ -649,9 +752,43 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             }
             case HubWire.SET_ALIAS:
                 return setAlias(HubBundles.Alias.from(request), response);
+            case HubWire.SET_HOST_MODE:
+                return setHostMode(HubBundles.HostMode.from(request), response);
+            case HubWire.REQUEST_RECONNECT: {
+                boolean owned;
+                synchronized (this) {
+                    if (callback == null) return HubWire.DENIED;
+                    owned = hostOwned;
+                }
+                if (!owned) return HubWire.FAILED;
+                hostSession.requestReconnect();
+                return HubWire.OK;
+            }
             default:
                 return HubWire.FAILED;
         }
+    }
+
+    private int setHostMode(HubBundles.HostMode mode, Bundle response) {
+        synchronized (this) {
+            if (closed || callback == null) return HubWire.DENIED;
+            if (!mode.address.isEmpty()) bind(mode.address);
+            if (mode.enabled && address.isEmpty()) return HubWire.FAILED;
+            if (hostOwned != mode.enabled) {
+                hostOwned = mode.enabled;
+                loseControl();
+                sessionGeneration = hostSession.configure(hostOwned, address);
+                DiagnosticLog.i(TAG, "Hub AACP ownership switched to " + (hostOwned ? "host" : "app")
+                    + " (gen=" + sessionGeneration + ")");
+            } else if (hostOwned) {
+                sessionGeneration = hostSession.configure(true, address);
+            }
+        }
+        sight();
+        publish();
+        scan.refresh();
+        response.putAll(state.toBundle());
+        return HubWire.OK;
     }
 
     private static String nonNull(String value) { return value == null ? "" : value; }
@@ -693,7 +830,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             popupCredential = hello.popupCredential;
             controlTarget = hello.controlTarget;
             // A fresh app has not reported its session yet.
-            loseControl();
+            if (!hostOwned) loseControl();
             bind(hello.address);
         }
         sight();

@@ -46,6 +46,7 @@ class ControlSession(private val context:Context,private val scope:CoroutineScop
     }
 
     @Volatile private var socket:BluetoothSocket?=null
+    @Volatile private var suspendedByHost = false
     private val sessionSequence=AtomicLong()
     private val sessionIds=ConcurrentHashMap<BluetoothSocket,Long>()
     private val outbox=Channel<Command>(Channel.UNLIMITED)
@@ -137,6 +138,10 @@ class ControlSession(private val context:Context,private val scope:CoroutineScop
     fun reconnectIfClosed() { if(socket==null)reconnect.trySend(Unit) }
     fun closeSocket() { runCatching{socket?.close()} }
     fun reconnectNow() { closeSocket();reconnect.trySend(Unit) }
+    fun setSuspendedByHost(suspended: Boolean) {
+        suspendedByHost = suspended
+        if (suspended) closeSocket() else reconnect.trySend(Unit)
+    }
 
     /** Reopens the channel so the headset reports every setting again. */
     fun restartForReadback() { prepareReadback();reconnectNow() }
@@ -235,6 +240,10 @@ class ControlSession(private val context:Context,private val scope:CoroutineScop
             var watchdog:Job?=null
             val silent=AtomicBoolean(false)
             try {
+                if(suspendedByHost){
+                    reconnect.receive()
+                    continue
+                }
                 val adapter=context.getSystemService(BluetoothManager::class.java).adapter ?: throw IOException(strings(R.string.bluetooth_unavailable))
                 if(!adapter.isEnabled)throw IOException(strings(R.string.bluetooth_disabled))
                 val target=adapter.getRemoteDevice(DeviceRepository.state.value.address)

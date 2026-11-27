@@ -4,6 +4,23 @@
 
 ---
 
+## AACP 宿主迁移第三阶段：宿主会话与读取链路（2026-11-27）
+
+按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第三阶段实现宿主 AACP 会话与读取链路，在 `com.xiaomi.bluetooth` 独立恢复绑定、授权与 BR/EDR L2CAP `PSM 0x1001` 会话。
+
+- **实现范围**：
+  - [AacpSessionPolicy](../core/protocol/src/main/kotlin/com/hyper/podsrx/protocol/AacpSessionPolicy.kt) 统一封装配对/ACL/音频路由/竞争输出/通话门控、握手帧序列、静默看门狗与退避策略。
+  - [HubWire](../core/wire/src/main/java/com/hyper/podsrx/hook/HubWire.java) 升级至 `VERSION = 2` 并新增 `SET_HOST_MODE`、`REQUEST_RECONNECT`；[HubBundles](../core/wire/src/main/java/com/hyper/podsrx/hook/HubBundles.java) 扩展 `HostMode` 及 `State.hostOwned`、`State.sessionGeneration`、`State.equalizer`。
+  - [HostClassicTransport](../hook/src/main/java/com/hyper/podsrx/hook/HostClassicTransport.java)、[AirCoreGuard](../hook/src/main/java/com/hyper/podsrx/hook/AirCoreGuard.java)、[HostAacpSession](../hook/src/main/java/com/hyper/podsrx/hook/HostAacpSession.java) 与 [HubHost](../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java) 实现宿主持有 L2CAP 建连、ROM `ConnectL2cap` 拦截与旧通道释放、全量读取分发及 `KeyVault` 持久化。
+  - [DeviceRepository](../app/src/main/java/com/hyper/podsrx/device/DeviceRepository.kt)、[FrameworkBridge](../app/src/main/java/com/hyper/podsrx/device/FrameworkBridge.kt)、[ControlSession](../app/src/main/java/com/hyper/podsrx/device/ControlSession.kt)、[HubClient](../app/src/main/java/com/hyper/podsrx/device/HubClient.kt)、[PodsService](../app/src/main/java/com/hyper/podsrx/device/PodsService.kt) 及双风格设置页新增默认关闭的「宿主管理 AACP（试验）」开关与单所有者交接。
+- **构建与单测门禁**：`core:protocol:test`（131 项）、`core:wire:testDebugUnitTest`（14 项）、`app:testDebugUnitTest`（110 项）、`:hook:compileDebugJavaWithJavac` 与 `:app:assembleDeviceTest` 全部通过。
+- **真机验收（Xiaomi 17 Pro `OS4.0.6.0.XBLCNXM` / AirPods 5 `A3441`，脱敏地址 `XX:XX:XX:XX:3F:48`，固件 `90.3431000025000000.7362`）**：
+  - **强杀 App 保活**：`am force-stop com.hyper.podsrx` 后 `pidof com.hyper.podsrx` 为空，宿主记录 `App left the hub` 但保持 L2CAP 会话与 `Host AACP audio source` 事件读取。
+  - **无 App 蓝牙开关恢复**：无 App 状态下关闭并重开蓝牙，宿主（`app_uid: 1002`）自动释放旧通道并重建 `channel: 4097`（`rx_mtu: 8087`），融合设备中心恢复 `matched=true, live=true, connected=true` 并回读型号与固件。
+  - **无 App 宿主冷重启恢复**：`am force-stop com.xiaomi.bluetooth` 后宿主自动重建（PID `4460 -> 14158`），在 `State hub ready` 后 `25 ms` 内恢复 `channel: 4097` 连接与 `A3441` 信息回读，并持续拦截 ROM `ConnectL2cap`。
+
+---
+
 ## AACP 宿主迁移第二阶段：融合设备中心卡片与“更多设置”（2026-11-27）
 
 按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第二阶段完成融合设备中心展示身份、“更多设置”冷启动与 AACP 实时控制门控的解耦。

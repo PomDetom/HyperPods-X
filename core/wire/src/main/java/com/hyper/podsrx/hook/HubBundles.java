@@ -279,6 +279,29 @@ public final class HubBundles {
         }
     }
 
+    /** SET_HOST_MODE, switching the single AACP session owner to or from the host. */
+    public static final class HostMode {
+        public final boolean enabled;
+        public final String address;
+
+        public HostMode(boolean enabled, String address) {
+            this.enabled = enabled;
+            this.address = address == null ? "" : address;
+        }
+
+        public Bundle toBundle() {
+            Bundle out = new Bundle();
+            out.putBoolean("enabled", enabled);
+            out.putString("address", address);
+            return out;
+        }
+
+        public static HostMode from(Bundle in) {
+            if (in == null) return new HostMode(false, "");
+            return new HostMode(in.getBoolean("enabled"), in.getString("address"));
+        }
+    }
+
     // hub -> app and other hosts
 
     public static final int LID_UNKNOWN = -1, LID_CLOSED = 0, LID_OPEN = 1;
@@ -295,10 +318,16 @@ public final class HubBundles {
         public final int product;
         /** Confirmed AACP model number, retained across App stops when known. */
         public final String model;
-        /** The latest PUSH_CONTROL; {@link Control#DISCONNECTED} while the app is dead. */
+        /** The latest PUSH_CONTROL or host session snapshot; {@link Control#DISCONNECTED} when idle. */
         public final Control control;
         /** Whether the app's callback binder is alive. */
         public final boolean appAlive;
+        /** Whether the Bluetooth host owns the AACP session. */
+        public final boolean hostOwned;
+        /** Monotonic owner/session generation bumped on handoff, close, or rebind. */
+        public final long sessionGeneration;
+        /** Confirmed EQ tuple [state, low, mid, high], or null when unreported. */
+        public final int[] equalizer;
         /** The hub owns the bound headset's popup in place of the ROM's. */
         public final boolean replaceSystemPopup;
         public final int scanMode;
@@ -316,6 +345,14 @@ public final class HubBundles {
         public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
                 Control control, boolean appAlive, boolean replaceSystemPopup, int scanMode,
                 int broadcasts, int trusted, int candidates, int matches, long started) {
+            this(address, readings, lid, product, model, control, appAlive, false, 0L, null,
+                replaceSystemPopup, scanMode, broadcasts, trusted, candidates, matches, started);
+        }
+
+        public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
+                Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
+                boolean replaceSystemPopup, int scanMode,
+                int broadcasts, int trusted, int candidates, int matches, long started) {
             this.address = address == null ? "" : address;
             this.readings = Collections.unmodifiableMap(new LinkedHashMap<>(readings));
             this.lid = lid;
@@ -323,6 +360,9 @@ public final class HubBundles {
             this.control = control == null ? Control.DISCONNECTED : control;
             this.model = model == null || model.isEmpty() ? this.control.model : model;
             this.appAlive = appAlive;
+            this.hostOwned = hostOwned;
+            this.sessionGeneration = sessionGeneration;
+            this.equalizer = equalizer == null ? null : equalizer.clone();
             this.replaceSystemPopup = replaceSystemPopup;
             this.scanMode = scanMode;
             this.broadcasts = broadcasts;
@@ -333,21 +373,22 @@ public final class HubBundles {
         }
 
         public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1, "",
-            Control.DISCONNECTED, false, false, SCAN_OFF, 0, 0, 0, 0, 0);
+            Control.DISCONNECTED, false, false, 0L, null, false, SCAN_OFF, 0, 0, 0, 0, 0);
 
         /** Equal but for reading refresh times, which consumers need not hear about. */
         public boolean sameContent(State other) {
             if (other == this) return true;
             return other != null && address.equals(other.address) && lid == other.lid && product == other.product
-                && model.equals(other.model) && appAlive == other.appAlive
+                && model.equals(other.model) && appAlive == other.appAlive && hostOwned == other.hostOwned
+                && sessionGeneration == other.sessionGeneration && Arrays.equals(equalizer, other.equalizer)
                 && replaceSystemPopup == other.replaceSystemPopup
                 && scanMode == other.scanMode && started == other.started && control.sameContent(other.control)
                 && BatteryLedgerKt.content(readings).equals(BatteryLedgerKt.content(other.readings));
         }
 
-        /** Whether native panels may drive the session: the app is alive and its channel connected. */
+        /** Whether native panels may consume live session state from the active owner. */
         public boolean controlAlive() {
-            return appAlive && control.connected;
+            return (hostOwned || appAlive) && control.connected;
         }
 
         public Bundle toBundle() {
@@ -360,6 +401,9 @@ public final class HubBundles {
             out.putString("model", model);
             out.putBundle("control", control.toBundle());
             out.putBoolean("appAlive", appAlive);
+            out.putBoolean("hostOwned", hostOwned);
+            out.putLong("sessionGeneration", sessionGeneration);
+            if (equalizer != null) out.putIntArray("equalizer", equalizer.clone());
             out.putBoolean("replaceSystemPopup", replaceSystemPopup);
             out.putInt("scanMode", scanMode);
             out.putInt("broadcasts", broadcasts);
@@ -373,9 +417,11 @@ public final class HubBundles {
         public static State from(Bundle in) {
             if (in == null) return EMPTY;
             Control control = Control.from(in.getBundle("control"));
+            int[] eq = in.getIntArray("equalizer");
             return new State(in.getString("address"), HubBundles.readings(in.getBundle("readings")),
                 in.getInt("lid", LID_UNKNOWN), in.getInt("product", -1), in.getString("model", control.model),
-                control, in.getBoolean("appAlive"), in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
+                control, in.getBoolean("appAlive"), in.getBoolean("hostOwned"), in.getLong("sessionGeneration"),
+                eq, in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
                 in.getInt("broadcasts"), in.getInt("trusted"), in.getInt("candidates"), in.getInt("matches"),
                 in.getLong("started"));
         }

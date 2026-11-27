@@ -327,13 +327,16 @@ private fun LazyListScope.moduleSettings(state: PodsState, onOverlay: () -> Unit
 }
 
 private fun LazyListScope.connectionSettings(state: PodsState, onConnect: () -> Unit, onSystemBluetooth: () -> Unit) {
-    miuixGroupedItems("connectionStatus", listOf("name", "status", "autoConnect", "bluetooth", "connect")) { key ->
+    miuixGroupedItems("connectionStatus", listOf("name", "status", "autoConnect", "hostAacp", "bluetooth", "connect")) { key ->
         when (key) {
             "name" -> InfoRow("AirPods", state.displayName)
             "status" -> InfoRow("状态", if (state.connected) "已连接" else "未连接")
             "autoConnect" -> ToggleRow(SettingsToggle.AUTO_CONNECT.title,
                 "启用后，AirPods 将尝试自动连接到此设备。否则，它们将仅在上次连接时尝试自动连接。",
                 state.autoConnect, onChange = DeviceRepository::setAutoConnect)
+            "hostAacp" -> ToggleRow("宿主管理 AACP（试验）",
+                "由小米蓝牙宿主独立运行 AACP 读取会话，关闭 App 后仍维持状态同步。",
+                state.hostAacpEnabled, onChange = DeviceRepository::setHostAacpEnabled)
             "bluetooth" -> RowItem("系统蓝牙", action = onSystemBluetooth)
             "connect" -> RowItem(if (state.running) "重新连接" else "连接耳机") {
                 if (state.running) PodsService.reconnect() else onConnect()

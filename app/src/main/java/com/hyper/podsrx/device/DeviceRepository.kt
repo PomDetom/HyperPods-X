@@ -25,6 +25,7 @@ import com.hyper.podsrx.protocol.Battery
 import com.hyper.podsrx.protocol.BatteryLedger
 import com.hyper.podsrx.protocol.Event
 import com.hyper.podsrx.protocol.Reading
+import com.hyper.podsrx.protocol.WearState
 import com.hyper.podsrx.protocol.content
 import java.io.File
 import java.util.concurrent.Executors
@@ -61,6 +62,7 @@ data class PodsState(
     ,val adaptiveTarget:Int?=null
     ,val controlRefreshUntil:Long=0L
     ,val product:Int=-1
+    ,val hostAacpEnabled:Boolean=false
     ,val hub:HubBundles.State?=null
     ,val hubStatus: UiText = text(R.string.hub_disconnected)
     /** Process to component to "" when its hook installed, or the failure's class name. */
@@ -103,7 +105,7 @@ object DeviceRepository {
         val p = app.getSharedPreferences("app", Context.MODE_PRIVATE)
         update { it.copy(address = p.getString("address", "")!!, name = p.getString("name", "AirPods")!!,
             model = p.getString("model", "")!!,
-            popupEnabled = p.getBoolean("popup",true), earAutomation = p.getBoolean("earAutomation",false),connectionPopup=p.getBoolean("connectionPopup",true),autoConnect=p.getBoolean("autoConnect",true),nativePopup=p.getBoolean("nativePopup",true),batteryAlerts=p.getBoolean("batteryAlerts",true),product=p.getInt("product",-1)) }
+            popupEnabled = p.getBoolean("popup",true), earAutomation = p.getBoolean("earAutomation",false),connectionPopup=p.getBoolean("connectionPopup",true),autoConnect=p.getBoolean("autoConnect",true),nativePopup=p.getBoolean("nativePopup",true),batteryAlerts=p.getBoolean("batteryAlerts",true),hostAacpEnabled=p.getBoolean("host_aacp_enabled",false),product=p.getInt("product",-1)) }
         // The case advertises its status even with the lid closed, so readings are never restored from disk.
         app.deleteSharedPreferences("battery_history")
     }
@@ -160,7 +162,7 @@ object DeviceRepository {
     fun bind(device: BluetoothDevice) {
         if (state.value.running) stop()
         app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putString("address",device.address).putString("name",device.name ?: "AirPods").remove("model").remove("product").apply()
-        update { PodsState(name=device.name ?: "AirPods", address=device.address,framework=it.framework,frameworkApi=it.frameworkApi,popupEnabled=it.popupEnabled,earAutomation=it.earAutomation,connectionPopup=it.connectionPopup,autoConnect=it.autoConnect,nativePopup=it.nativePopup,batteryAlerts=it.batteryAlerts) }
+        update { PodsState(name=device.name ?: "AirPods", address=device.address,framework=it.framework,frameworkApi=it.frameworkApi,popupEnabled=it.popupEnabled,earAutomation=it.earAutomation,connectionPopup=it.connectionPopup,autoConnect=it.autoConnect,nativePopup=it.nativePopup,batteryAlerts=it.batteryAlerts,hostAacpEnabled=it.hostAacpEnabled) }
         refreshLocalName()
         FrameworkBridge.publish()
         start()
@@ -180,7 +182,7 @@ object DeviceRepository {
         app.getSharedPreferences("app",0).edit().putBoolean("popup",enabled).apply(); update{it.copy(popupEnabled=enabled)}; FrameworkBridge.publish()
     }
     fun setConnectionPopup(enabled:Boolean) {
-        app.getSharedPreferences("app",0).edit().putBoolean("connectionPopup",enabled).apply();update{it.copy(connectionPopup=enabled)}
+        app.getSharedPreferences("app",0).edit().putBoolean("connectionPopup",enabled).apply();update{it.copy(connectionPopup=enabled)};FrameworkBridge.publish()
     }
     fun setAutoConnect(enabled:Boolean) {
         app.getSharedPreferences("app",0).edit().putBoolean("autoConnect",enabled).apply();update{it.copy(autoConnect=enabled)};FrameworkBridge.publish()
@@ -203,7 +205,14 @@ object DeviceRepository {
     }
     fun setEarAutomation(enabled:Boolean) {
         app.getSharedPreferences("app",0).edit().putBoolean("earAutomation",enabled).apply(); update{it.copy(earAutomation=enabled)}
+        FrameworkBridge.publish()
         PodsService.earAutomationChanged()
+    }
+    fun setHostAacpEnabled(enabled:Boolean) {
+        app.getSharedPreferences("app",0).edit().putBoolean("host_aacp_enabled",enabled).apply()
+        update{it.copy(hostAacpEnabled=enabled)}
+        FrameworkBridge.publish()
+        PodsService.hostAacpModeChanged(enabled)
     }
     /** Merges by the rules shared with the Bluetooth host; see [BatteryLedger.merged]. */
     fun batteries(values:List<Battery>, precise:Boolean, control:Boolean=false) {
@@ -224,10 +233,44 @@ object DeviceRepository {
     fun hub(h:HubBundles.State) {
         val offset=System.currentTimeMillis()-android.os.SystemClock.elapsedRealtime()
         val readings=h.readings.mapValues{it.value.copy(updated=it.value.updated+offset)}
-        update{it.copy(hub=h,batteries=if(h.address.equals(it.address,true))readings else it.batteries,
-            lidOpen=when(h.lid){HubBundles.LID_OPEN->true;HubBundles.LID_CLOSED->false;else->null},
-            broadcasts=h.broadcasts,trustedBroadcasts=h.trusted,proximityCandidates=h.candidates,identityMatches=h.matches)}
-        if(h.product>=0)product(h.product)
+        update { s ->
+            val match = h.address.equals(s.address, true)
+            val base = s.copy(
+                hub = h,
+                batteries = if (match) readings else s.batteries,
+                lidOpen = when (h.lid) { HubBundles.LID_OPEN -> true; HubBundles.LID_CLOSED -> false; else -> null },
+                broadcasts = h.broadcasts,
+                trustedBroadcasts = h.trusted,
+                proximityCandidates = h.candidates,
+                identityMatches = h.matches,
+            )
+            if (h.hostOwned && match) {
+                val c = h.control
+                val hostControls = c.controls.mapValues { (_, arr) -> arr.toList() }
+                val wear = when (c.wearCount) {
+                    2 -> Event.Wearing(WearState.IN_EAR, WearState.IN_EAR)
+                    1 -> Event.Wearing(WearState.IN_EAR, WearState.OUT_OF_EAR)
+                    0 -> Event.Wearing(WearState.OUT_OF_EAR, WearState.OUT_OF_EAR)
+                    else -> null
+                }
+                base.copy(
+                    connected = c.connected,
+                    model = h.model.ifBlank { c.model.ifBlank { s.model } },
+                    name = c.name.ifBlank { s.name },
+                    firmware = c.firmware.ifBlank { s.firmware },
+                    controls = if (c.connected) hostControls else emptyMap(),
+                    equalizer = if (c.connected) h.equalizer?.toList() else null,
+                    wearing = if (c.connected) wear else null,
+                    status = if (c.connected) text(R.string.earbud_control_connected) else text(R.string.waiting_earbuds),
+                )
+            } else if (!h.hostOwned && s.hub?.hostOwned == true) {
+                base.copy(connected = false, controls = emptyMap(), equalizer = null, wearing = null)
+            } else {
+                base
+            }
+        }
+        if (h.model.isNotBlank() && h.address.equals(state.value.address, true)) model(h.model)
+        if (h.product >= 0) product(h.product)
         saveDiagnostics()
     }
     fun batterySummary():String = listOf(4 to strings(R.string.left),2 to strings(R.string.right),8 to strings(R.string.case_short)).joinToString(" · ") { (id,label) ->
@@ -256,7 +299,8 @@ object DeviceRepository {
     }
     /** What the hub holds, side by side with the app's own readings while both paths run. */
     private fun hubDiagnostic(h:HubBundles.State):JSONObject = JSONObject()
-        .put("appAlive",h.appAlive).put("controlConnected",h.control.connected).put("replaceSystemPopup",h.replaceSystemPopup)
+        .put("appAlive",h.appAlive).put("hostOwned",h.hostOwned).put("sessionGeneration",h.sessionGeneration)
+        .put("controlConnected",h.control.connected).put("replaceSystemPopup",h.replaceSystemPopup)
         .put("lid",h.lid).put("product",h.product).put("scanMode",h.scanMode)
         .put("batteries",h.readings.entries.joinToString(" "){(id,r)->"${id}:${r.level}${if(r.charging)"+" else ""}${if(r.control)"c" else ""}"})
         .put("broadcasts",h.broadcasts).put("trusted",h.trusted).put("candidates",h.candidates).put("matches",h.matches)

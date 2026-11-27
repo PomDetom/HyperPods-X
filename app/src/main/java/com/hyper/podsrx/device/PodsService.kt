@@ -42,7 +42,25 @@ class PodsService: Service() {
         fun spatialRecenter(){instance?.spatial?.recenter()}
         fun spatialMode(mode:SpatialMode){instance?.spatial?.selectMode(mode)?:DeviceRepository.message(R.string.connect_earbuds_first)}
         fun earAutomationChanged(){instance?.earDetection?.preferenceChanged()}
-        fun reconnect() {instance?.control?.reconnectNow()?:DeviceRepository.start()}
+        fun hostAacpModeChanged(enabled: Boolean) {
+            val service = instance ?: return
+            if (enabled) {
+                service.control.setSuspendedByHost(true)
+                service.hubClient.setHostMode(true)
+            } else {
+                service.hubClient.setHostMode(false) { service.control.setSuspendedByHost(false) }
+            }
+        }
+        fun reconnect() {
+            val service = instance
+            if (service == null) {
+                DeviceRepository.start()
+            } else if (DeviceRepository.state.value.hostAacpEnabled) {
+                service.hubClient.requestHostReconnect()
+            } else {
+                service.control.reconnectNow()
+            }
+        }
         fun setCallControl(flipped:Boolean) {
             val current=DeviceRepository.state.value.controls[0x24]?:return
             if(current.size<2)return
@@ -148,6 +166,7 @@ class PodsService: Service() {
         startForeground(10,notification(strings(R.string.connecting_airpods)))
         DeviceRepository.update{it.copy(running=true,message="",messageCode=0,messageControl=null,messageText=text(""))}
         control=ControlSession(this,scope,controlListener)
+        if (DeviceRepository.state.value.hostAacpEnabled) control.setSuspendedByHost(true)
         spatial=SpatialAudio(this,write={packet->control.write(packet)},restartControl={control.restartForReadback()})
         spatial.start()
         registerReceiver(systemReceiver,IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply{

@@ -99,6 +99,40 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
 
     fun pushKeys() { scope.launch{sendKeys()} }
 
+    fun setHostMode(enabled: Boolean, onSettled: (() -> Unit)? = null) {
+        scope.launch {
+            val binder = hub
+            if (binder != null) {
+                val (status, reply) = runCatching {
+                    transact(
+                        binder,
+                        HubWire.SET_HOST_MODE,
+                        HubBundles.HostMode(enabled, DeviceRepository.state.value.address).toBundle(),
+                    )
+                }.getOrElse {
+                    if (hub === binder) { drop(); connect() }
+                    onSettled?.invoke()
+                    return@launch
+                }
+                if (status == HubWire.OK) {
+                    DeviceRepository.hub(HubBundles.State.from(reply))
+                } else if (reply.getBoolean("retired") || status == HubWire.DENIED) {
+                    if (hub === binder) { drop(); connect() }
+                } else {
+                    DeviceRepository.log(strings(R.string.hub_request_failed, HubWire.SET_HOST_MODE, reply.getString("status") ?: status))
+                }
+            }
+            onSettled?.invoke()
+        }
+    }
+
+    fun requestHostReconnect() {
+        scope.launch {
+            val binder = hub ?: return@launch
+            call(binder, HubWire.REQUEST_RECONNECT, Bundle())
+        }
+    }
+
     /** Which hooks each scoped process installed, as the hub collected them. */
     fun refreshDiagnostics() {
         scope.launch {
@@ -145,10 +179,11 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
     fun close() {
         closed=true
         runCatching{context.unregisterReceiver(readyReceiver)}
-        // The hub keeps the control readings but stops trusting the session at once.
+        // The hub keeps the control readings but stops trusting the app session at once.
         val binder=hub
+        val hostOwned = DeviceRepository.state.value.hostAacpEnabled
         scope.cancel()
-        if(binder!=null)runCatching{transact(binder,HubWire.PUSH_CONTROL,HubBundles.Control.DISCONNECTED.toBundle())}
+        if(binder!=null && !hostOwned)runCatching{transact(binder,HubWire.PUSH_CONTROL,HubBundles.Control.DISCONNECTED.toBundle())}
         drop()
         DeviceRepository.update{it.copy(hub=null,hubStatus=text(R.string.hub_disconnected))}
     }
@@ -177,7 +212,11 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
         DeviceRepository.hub(HubBundles.State.from(reply))
         DeviceRepository.log(strings(R.string.bluetooth_hub_connected))
         sendKeys()
-        pushControl()
+        if (DeviceRepository.state.value.hostAacpEnabled) {
+            setHostMode(true)
+        } else {
+            pushControl()
+        }
         refreshDiagnostics()
         // A restarted host's processes report their hooks a moment after it comes up.
         scope.launch{delay(DIAGNOSTICS_SETTLE_MS);refreshDiagnostics()}
@@ -228,6 +267,7 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
     }
 
     private fun pushControl() {
+        if (DeviceRepository.state.value.hostAacpEnabled) return
         val binder=hub?:return
         call(binder,HubWire.PUSH_CONTROL,control(DeviceRepository.state.value,controlBatteries.value).toBundle())
     }
