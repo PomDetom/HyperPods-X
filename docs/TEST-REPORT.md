@@ -1,6 +1,48 @@
 # HyperPods-X 真机联调与测试记录
 
-适配基线详见 [DEVICE-BASELINE.md](DEVICE-BASELINE.md)。本文档记录各功能迭代在目标真机（Xiaomi 17 Pro Max / HyperOS 4）及耳机（AirPods 5 / AirPods Pro 3）上的联调与验收结果。
+适配基线详见 [DEVICE-BASELINE.md](DEVICE-BASELINE.md)。本文档记录各功能迭代在目标真机（Xiaomi 17 Pro / HyperOS 4）及耳机（AirPods 5 / AirPods Pro 3）上的联调与验收结果。
+
+---
+
+## AACP 宿主迁移第一阶段：真机基线与会话选型（2026-11-27）
+
+按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第一阶段要求完成宿主环境检查、`BluetoothExtension.apk` 静态分析、AirPods 5 实机建连基线采集，并确认采用 **方案 B（Hub 自建 BR/EDR L2CAP `PSM 0x1001` 会话）**。
+
+### 1. 实测环境与宿主权限
+
+| 项目 | 实测值 |
+| --- | --- |
+| 测试设备 | Xiaomi 17 Pro（`25098PN5AC` / `pandora`），系统指纹 `Xiaomi/pandora/pandora:17/CP2A.260605.016/OS4.0.6.0.XBLCNXM:user/release-keys` |
+| 宿主包与进程 | `com.xiaomi.bluetooth`（`/system_ext/app/BluetoothExtension/BluetoothExtension.apk`，PID `32733`） |
+| 宿主 UID 与权限 | `sharedUser=android.uid.bluetooth`（UID `1002`）；`BLUETOOTH_CONNECT`、`BLUETOOTH_SCAN`、`BLUETOOTH_PRIVILEGED`、`BLUETOOTH_STACK`、`BLUETOOTH_ADMIN` 均为 `SYSTEM_FIXED \| GRANTED_BY_DEFAULT` |
+| 被测应用版本 | `com.hyper.podsrx` `0.5.1-dev-device-test`（`versionCode=59`） |
+| 被测耳机 | AirPods 5 `A3441`（脱敏地址 `XX:XX:XX:XX:3F:48`，固件 `90.3431000025000000.7362`，A2DP / HFP 活跃连接） |
+
+### 2. `AirCoreManager` 静态与实机行为
+
+对 `/system_ext/app/BluetoothExtension/BluetoothExtension.apk`（`classes.dex`）反汇编及真机 `logcat` 跟踪结果：
+
+- **建连路径**：`AirCoreManager`（`La2/a;`）在 `handleHfpConnectionChanged` 与 `handleHfpServiceConnected` 后向内部 Handler 投递延迟消息 `what=1`（2 s），在 `La2/a;.i` 中调用 `AirLocalStorage.isFeatureSupport(context, device, "ConnectL2cap")`。通过后由 `La2/b;.b` 将设备写入 `persist.bluetooth.l2cap.connect.fcr.basic.mode.whitelist`，由 `La2/f;.g` 反射调用 `BluetoothDevice.createL2capSocket(4097)`。
+- **AirPods 5 实测表现**：HFP 连接后 2 s 触发 `AirCoreManager: msg.what: 1`，随后 `AirLocalStorage: isFeatureSupport deviceModel is null` -> `onDeviceConnected not target devices`，未建立 ROM 原生通道。
+- **断线与释放**：`ReceiveDataThread`（`Lc2/g;`）读异常后由 `La2/b;.g` 从上述白名单移除设备并经 `Lc2/f;.f` -> `Lc2/e;.e()` 关闭 `BluetoothSocket`，无独立于 HFP 事件的自动重连循环；通过 `BluetoothHeadsetService` 持有的 `AirCoreManager` 断连入口可关闭旧套接字并清理 `WearDetectionManager`（`Ld2/a;`）。
+- **协议能力上限（否定方案 A 依据）**：
+  - `Lc2/a;` 仅发送 AACP 1.2 握手（`00 00 04 00 01 00 02 00 ...`）、`0x0F` 通知订阅与硬编码 `0x34=01`，未发送 `0x4D` 能力声明与 `0x30/0x31` 身份密钥请求。
+  - `Lf2/b;` 仅支持写入 `air_anc`（`0x0D`）；`Lf2/c;` 仅解析 `0x0D`、`0x1B`、`0x0A`、`0x06`、`0x04` 五类字段，不支持 `0x2E` 自适应强度、`0x63` EQ、`0x4B` 对话感知与 `0x17` 姿态流。
+  - 建连同时拉起原生 `WearDetectionManager`，与模块 `EarPlaybackPolicy` 存在媒体按键冲突风险。
+
+### 3. AirPods 5（`A3441`）应用基线与扫描/接收器状态
+
+- **锁屏保护**：锁屏息屏状态（`mWakefulness=Dozing`、`mDreamingLockscreen=true`）启动应用（PID `703`，`PodsService` 前台运行）完成 `App joined the hub`，受 `ControlSession.phoneInUse()` 保护未发起 L2CAP 建连。
+- **解锁建连与回读**：解锁后系统蓝牙栈（`btif_sock_l2cap.cc`）为 `xx:xx:xx:xx:3f:48` 建立经典 L2CAP 通道（`channel: 4097`、`is_le: false`、`rx_mtu: 8087`、`app_uid: 10424`）；`ControlSession` 完成握手并回读 `A3441` 状态，包括 `0x0d`（`[2, 0, 0, 0]`）、`0x25`（`[1, 0, 0, 0]`）、`0x23`（`[0, 0, 0, 0]`）、`0x1f`（`[80, 80, 0, 0]`）、`0x2e`（`[50, 0, 0, 0]`）、`0x4e` 卡片状态、`0x0e` 音频来源（`2` -> `0`）、`0x06` 佩戴状态（`OUT_OF_EAR / OUT_OF_EAR`）及 `0x31` 身份密钥，并确认融合设备中心 `Native fusion target: matched=true`（`model=A3441`、`connected=true`、`heartbeatFresh=true`）。另记录到未解码报文 `0x55`（10 字节）、`0x2e`（17 字节）、`0x8`（10 字节）、`0xc`（14 字节）。
+- **强杀清理与扫描/电量基线**：`am force-stop com.hyper.podsrx` 后宿主立即输出 `App left the hub` 并将 `connected` 置为 `false`；`dumpsys bluetooth_manager` 的 `LE Scanner Map` 显示 `android.uid.bluetooth:1002` 仅保留 Hub 的 2 个 BLE 扫描器（`LOW_LATENCY` 过滤 `[7, 25]` 与 `BALANCED` 过滤 `[7, 17]`）及 1 个系统 UUID 扫描器，功耗严重度均为 `NORMAL`；`dumpsys activity broadcasts` 中 `com.hyper.podsrx.HUB_CONNECT` 与 `com.hyper.podsrx.HUB_CAPABILITIES` 接收器各保持 1 个。亮息屏切换时 `Hub live scan off` / `Hub live scan live` 正常暂停与恢复，控制通道断开且无新广播满 60 s 后触发 `Hub hid readings unheard for 60 s` 淘汰过期电量读数。
+
+### 4. 已确认方案与已知限制
+
+- **会话所有权与回滚边界**（见 [AACP 会话所有权 Note](../.agents/notes/proposed/architecture/2026-11-26-aacp-session-ownership.md)）：确认由 `com.xiaomi.bluetooth` 内 Hub 自建 `PSM 0x1001` 会话；绑定设备处于宿主托管或 App 存活时统一拦截 `AirLocalStorage.isFeatureSupport(..., "ConnectL2cap")`，接管前先释放已有 `AirCoreManager` 套接字；试验阶段宿主开关默认关闭，保留 App `ControlSession` 作为版本及运行回滚基线。
+- **已知限制与待补测项**：
+  - AirPods Pro 3（`A3065`）的 ROM 原生建连竞争、逐项能力清单实测在对应耳机就位后补测。
+  - Hub 宿主侧直接调用 `createL2capSocket(0x1001)` 的建连与握手验证归入第 3 阶段实施与实测。
+  - 熄屏静置 30 分钟扫描功耗及完整离开/返回场景待按长稳测试窗口补录。
 
 ---
 
