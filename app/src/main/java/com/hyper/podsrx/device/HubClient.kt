@@ -153,6 +153,54 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) {
         }
     }
 
+    fun setSpatialFixed(enabled: Boolean) {
+        scope.launch {
+            val current = DeviceRepository.state.value.spatial
+            if (current.modeChanging) return@launch
+            val binder = hub
+            if (binder == null) {
+                DeviceRepository.update {
+                    it.copy(spatial = it.spatial.copy(notice = text(R.string.spatial_host_not_ready)))
+                }
+                return@launch
+            }
+            val requested = if (enabled) SpatialMode.FIXED else SpatialMode.OFF
+            DeviceRepository.update {
+                it.copy(spatial = it.spatial.copy(modeChanging = true, requestedMode = requested, notice = text("")))
+            }
+            val (status, reply) = runCatching {
+                transact(binder, HubWire.SET_SPATIAL_FIXED, HubBundles.spatialFixedRequest(enabled))
+            }.getOrElse {
+                if (hub === binder) { drop(); connect() }
+                DeviceRepository.update {
+                    it.copy(spatial = it.spatial.copy(
+                        modeChanging = false, requestedMode = null,
+                        notice = text(R.string.spatial_mode_update_failed)))
+                }
+                return@launch
+            }
+            if (status == HubWire.OK) {
+                DeviceRepository.hub(HubBundles.State.from(reply))
+            } else if (reply.getBoolean("retired") || status == HubWire.DENIED) {
+                if (hub === binder) { drop(); connect() }
+                DeviceRepository.update {
+                    it.copy(spatial = it.spatial.copy(
+                        modeChanging = false, requestedMode = null,
+                        notice = text(R.string.spatial_host_not_ready)))
+                }
+            } else {
+                val errorText = reply.getString("status")?.takeIf { it.isNotBlank() }
+                DeviceRepository.hub(HubBundles.State.from(reply))
+                DeviceRepository.update {
+                    it.copy(spatial = it.spatial.copy(
+                        modeChanging = false, requestedMode = null,
+                        notice = errorText?.let(::text) ?: text(R.string.spatial_mode_update_failed)))
+                }
+                DeviceRepository.log(strings(R.string.hub_request_failed, HubWire.SET_SPATIAL_FIXED, errorText ?: status))
+            }
+        }
+    }
+
     fun submitControl(id: Int, values: List<Int>) {
         scope.launch {
             val binder = hub

@@ -70,10 +70,15 @@ class SpatialAudio(private val context:Service,private val write:(ByteArray)->Bo
     private val audio=context.getSystemService(AudioManager::class.java)
     private val spatial=audio.spatializer
     private val spatializerListener = object : Spatializer.OnSpatializerStateChangedListener {
-        override fun onSpatializerEnabledChanged(spatializer: Spatializer, enabled: Boolean) = refreshNow()
-        override fun onSpatializerAvailableChanged(spatializer: Spatializer, available: Boolean) = refreshNow()
+        override fun onSpatializerEnabledChanged(spatializer: Spatializer, enabled: Boolean) {
+            if (!suspendedByHost) refreshNow()
+        }
+        override fun onSpatializerAvailableChanged(spatializer: Spatializer, available: Boolean) {
+            if (!suspendedByHost) refreshNow()
+        }
     }
     private var observingSpatializer = false
+    @Volatile private var suspendedByHost = false
     private val transactionMutex=Mutex()
     @Volatile private var remote:IBinder?=null
     private val owner=Binder()
@@ -143,6 +148,7 @@ class SpatialAudio(private val context:Service,private val write:(ByteArray)->Bo
     private val wake=Channel<Unit>(Channel.CONFLATED)
     private val followMs=1500L
     private fun following():Boolean {
+        if(suspendedByHost)return false
         val s=DeviceRepository.state.value.spatial
         return DeviceRepository.pagesVisible.value>0||active||forwarding||s.calibrationMode||s.modeChanging||s.trackingRequested
     }
@@ -184,19 +190,33 @@ class SpatialAudio(private val context:Service,private val write:(ByteArray)->Bo
             catch(error:Exception){remote=null;Bundle().apply{putString("status",error.message?:error.javaClass.simpleName)}}
         }
     }
-    fun refreshNow(){wake.trySend(Unit)}
+    @Synchronized fun setSuspendedByHost(suspended: Boolean) {
+        if (suspendedByHost == suspended) return
+        suspendedByHost = suspended
+        if (suspended) {
+            if (active || forwarding || trackingRequested || DeviceRepository.state.value.spatial.calibrationMode) {
+                stopMotion(text(R.string.switching_spatial_mode))
+            }
+        } else {
+            refreshNow()
+        }
+    }
+    fun refreshNow(){if(!suspendedByHost)wake.trySend(Unit)}
     private suspend fun refresh(){
+        if(suspendedByHost)return
         val current=DeviceRepository.state.value
         if(current.address.isEmpty())return
         if(!active&&!current.spatial.calibrationMode&&current.model.isNotBlank()&&current.firmware.isNotBlank())loadCalibration()
         val queriedSession=session;val wasForwarding=forwarding
         val b=request(SpatialWire.QUERY)
+        if(suspendedByHost)return
         val bridgeReady=b.getBoolean("ok")
         val compatible=b.getBoolean("compatible")
         runCatching {
             val format=AudioFormat.Builder().setSampleRate(48000).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_5POINT1).build()
             val hasHead=spatial.isHeadTrackerAvailable
             synchronized(this){
+            if(suspendedByHost)return
             if(session!=queriedSession||forwarding!=wasForwarding)return
             if (bridgeReady && !compatible &&
                 (forwarding || trackingRequested && DeviceRepository.state.value.spatial.compatible)) {

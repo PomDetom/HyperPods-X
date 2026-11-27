@@ -275,6 +275,7 @@ object DeviceRepository {
                     c.connected -> text(R.string.conversation_wait_real_event)
                     else -> text(R.string.waiting_control_connection)
                 }
+                val hostSpatial = h.spatial
                 base.copy(
                     connected = c.connected,
                     model = h.model.ifBlank { c.model.ifBlank { s.model } },
@@ -287,6 +288,24 @@ object DeviceRepository {
                     controlRefreshUntil = if (keepState) c.refreshUntil else 0L,
                     wearing = if (c.connected) wear else null,
                     earDetectionStatus = hostEarStatus,
+                    spatial = s.spatial.copy(
+                        capable = hostSpatial.capable,
+                        available = hostSpatial.available,
+                        enabled = hostSpatial.enabled,
+                        route = hostSpatial.route,
+                        compatible = hostSpatial.compatible,
+                        bridge = hostSpatial.bridge,
+                        headAvailable = hostSpatial.headAvailable,
+                        actualMode = hostSpatial.actualMode,
+                        desiredMode = hostSpatial.desiredMode,
+                        nativeActive = hostSpatial.nativeActive,
+                        status = hostSpatial.status,
+                        modeChanging = hostSpatial.pending,
+                        requestedMode = if (hostSpatial.pending) s.spatial.requestedMode else null,
+                        trackingRequested = false,
+                        trackingStarting = false,
+                        stopping = false,
+                    ),
                     conversation = s.conversation.copy(
                         description = convDescription,
                         mode = "tracks",
@@ -312,6 +331,7 @@ object DeviceRepository {
                 base.copy(connected = false, controls = emptyMap(), equalizer = null, pending = emptySet(),
                     adaptiveTarget = null, controlRefreshUntil = 0L, wearing = null,
                     earDetectionStatus = text(R.string.waiting_control_connection),
+                    spatial = SpatialState(),
                     conversation = ConversationState())
             } else {
                 base

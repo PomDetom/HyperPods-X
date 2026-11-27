@@ -234,6 +234,12 @@ final class NativeControlHost {
             if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel anc request to host: " + value);
             return accepted;
         }
+        if ("spatial".equals(command) && hub != null && hub.isHostOwned()) {
+            if (!livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false)) return false;
+            boolean accepted = hub.submitPanelSpatial(registeredAddress, value == 1);
+            if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel spatial request to host: " + value);
+            return accepted;
+        }
         // The app hands this over when it joins the hub; it outlives the app's process.
         PendingIntent callback = hub == null ? null : hub.controlTarget();
         if (callback == null || !livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false) ||

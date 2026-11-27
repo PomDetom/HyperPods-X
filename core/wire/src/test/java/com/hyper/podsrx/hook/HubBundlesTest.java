@@ -335,5 +335,25 @@ public class HubBundlesTest {
         assertEquals(-1, empty.product);
         assertEquals(-1, empty.control.wearCount);
         assertTrue(HubBundles.batteries(new Bundle()).isEmpty());
+        assertSame(HubBundles.Spatial.IDLE, HubBundles.Spatial.from(null));
+    }
+
+    @Test public void spatialSnapshotAndRequestSurviveTheTrip() {
+        Bundle req = parcel(HubBundles.spatialFixedRequest(true));
+        assertTrue(req.getBoolean("enabled"));
+
+        HubBundles.Spatial spatial = new HubBundles.Spatial(
+            true, true, true, true, true, true, false, -1, -1, false, true, "Fixed spatial audio enabled");
+        HubBundles.State state = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            0x2720, "A3065", HubBundles.Control.DISCONNECTED, true, true, 9L, null,
+            new int[0], Map.of(), -1, 0, 0, HubBundles.EAR_STATUS_READY,
+            HubBundles.Conversation.IDLE, spatial, true, HubBundles.SCAN_IDLE, 1, 1, 1, 1, 777L);
+        HubBundles.State read = HubBundles.State.from(parcel(state.toBundle()));
+        assertTrue(spatial.sameContent(read.spatial));
+        assertTrue(read.spatial.capable);
+        assertTrue(read.spatial.compatible);
+        assertTrue(read.spatial.bridge);
+        assertTrue(read.spatial.pending);
+        assertEquals("Fixed spatial audio enabled", read.spatial.status);
     }
 }

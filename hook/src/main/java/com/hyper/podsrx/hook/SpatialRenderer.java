@@ -2,9 +2,13 @@ package com.hyper.podsrx.hook;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.database.ContentObserver;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.Spatializer;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -23,12 +27,19 @@ final class SpatialRenderer {
     private final AudioManager audio;
     private final Spatializer spatializer;
     private final SpatialOutputPreference outputPreference;
+    private final Runnable onStateChanged;
     private Method removeListener;
     private Object routeListener;
-    private boolean closed;
+    private ContentObserver settingsObserver;
+    private volatile boolean closed;
 
     SpatialRenderer(Context context, SharedPreferences preferences, AudioManager audio,
             Spatializer spatializer, SpatialOutputPreference outputPreference) {
+        this(context, preferences, audio, spatializer, outputPreference, null);
+    }
+
+    SpatialRenderer(Context context, SharedPreferences preferences, AudioManager audio,
+            Spatializer spatializer, SpatialOutputPreference outputPreference, Runnable onStateChanged) {
         this.context = context;
         this.preferences = preferences;
         rendererState = context.createDeviceProtectedStorageContext()
@@ -36,6 +47,7 @@ final class SpatialRenderer {
         this.audio = audio;
         this.spatializer = spatializer;
         this.outputPreference = outputPreference;
+        this.onStateChanged = onStateChanged;
     }
 
     void start() {
@@ -57,6 +69,19 @@ final class SpatialRenderer {
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             DiagnosticLog.w(TAG, "Spatial route listener unavailable", error);
         }
+        try {
+            ContentObserver observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override public void onChange(boolean selfChange) { onRouteChanged(); }
+                @Override public void onChange(boolean selfChange, Uri uri) { onRouteChanged(); }
+            };
+            for (String key : new String[]{RENDERER_ENABLED, NATIVE_PREFERENCE}) {
+                Uri uri = Settings.Global.getUriFor(key);
+                if (uri != null) context.getContentResolver().registerContentObserver(uri, false, observer);
+            }
+            settingsObserver = observer;
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Spatial settings observer unavailable", error);
+        }
         context.getMainExecutor().execute(this::onRouteChanged);
     }
 
@@ -66,6 +91,20 @@ final class SpatialRenderer {
         } catch (ReflectiveOperationException | RuntimeException error) {
             DiagnosticLog.w(TAG, "Spatial renderer route update failed", error);
         }
+        Runnable listener = onStateChanged;
+        if (!closed && listener != null) listener.run();
+    }
+
+    private String resolvedAddress() {
+        HubHost hub = HubHost.current();
+        String hubAddress = hub == null ? "" : hub.address();
+        return hubAddress.isEmpty() ? preferences.getString("address", "") : hubAddress;
+    }
+
+    private boolean isFeatureEnabled() {
+        if (preferences.getBoolean("enabled", false)) return true;
+        HubHost hub = HubHost.current();
+        return hub != null && hub.isHostOwned();
     }
 
     synchronized void sync() throws ReflectiveOperationException {
@@ -73,8 +112,8 @@ final class SpatialRenderer {
         int enabled = setting(RENDERER_ENABLED, -1);
         if (enabled != 0 && enabled != 1) return;
 
-        String address = preferences.getString("address", "");
-        boolean boundOutput = preferences.getBoolean("enabled", false) && !address.isEmpty() &&
+        String address = resolvedAddress();
+        boolean boundOutput = isFeatureEnabled() && !address.isEmpty() &&
             SpatialOutputPreference.isBoundMediaOutput(audio, address);
         if (!boundOutput || !outputPreference.isEnabled(spatializer, outputPreference.a2dpDevice(address))) {
             restoreNativeRenderer();
@@ -119,6 +158,14 @@ final class SpatialRenderer {
                 DiagnosticLog.w(TAG, "Spatial route listener removal failed", error);
             }
             routeListener = null;
+        }
+        if (settingsObserver != null) {
+            try {
+                context.getContentResolver().unregisterContentObserver(settingsObserver);
+            } catch (RuntimeException error) {
+                DiagnosticLog.w(TAG, "Spatial settings observer removal failed", error);
+            }
+            settingsObserver = null;
         }
         try {
             restoreNativeRenderer();

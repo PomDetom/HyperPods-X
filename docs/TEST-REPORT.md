@@ -4,6 +4,24 @@
 
 ---
 
+## AACP 宿主迁移第八阶段：固定空间音频（2026-11-27）
+
+| 项目 | 详情 |
+| --- | --- |
+| 分支 | `dev/aacp-host-migration` |
+| 构建号 | `versionCode=59` (`deviceTest`, 更新时间 `2026-11-27 16:42:00`) |
+| 门禁 | `:core:protocol:test` (135/135)、`:core:wire:testDebugUnitTest` (19/19)、`:app:testDebugUnitTest` (111/111)、`:hook:compileDebugJavaWithJavac`、`:app:assembleDeviceTest` 通过 |
+
+### 已实现与验证
+- **协议与状态镜像**：`HubWire` 升级至 `VERSION = 7`，新增 `SET_SPATIAL_FIXED = 12` 与 `HubBundles.Spatial` 快照，并在宿主接管期间同步映射至 `State.spatial` 及 `HubBundles.Control.spatial*`。
+- **宿主空间音频控制**：`SpatialHost`、`SpatialRenderer`、`HubHost` 与 `NativeControlHost` 在蓝牙宿主内直接管理固定／关闭切换与系统 `Spatializer` / 输出设备偏好状态，脱离 App 进程即可响应原生面板切换。
+- **真机问题修复与回归**：
+  - 补充 `SpatialHost` 对 A2DP 连接与活动设备变更广播监听及 `SpatialOutputPreference.isBoundMediaOutput` 兜底，修复接入/切换后融合设备中心不显示空间音频按钮的问题。
+  - 新增 `HubHost.publishImmediate()` 与 `NativeSpatialControlAdapter` 在途目标值 `pendingTarget`、`HubReader.pull()` 立即同步及非强制刷新，消除融合设备中心按钮 `0 -> 1 -> 0` 回弹抽搐。
+- **真机验收通过**：融合设备中心空间音频按钮显示正常、切换流畅无回弹，App、融合设备中心及小米音效（Sound Settings）三方状态同步一致。
+
+---
+
 ## AACP 宿主迁移第七阶段：对话感知（2026-11-27）
 
 | 项目 | 详情 |

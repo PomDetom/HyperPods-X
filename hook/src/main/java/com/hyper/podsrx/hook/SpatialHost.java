@@ -10,6 +10,9 @@ import java.lang.reflect.*;
 
 /** Owns only the explicitly requested, bound-device virtual head tracker. */
 final class SpatialHost extends Binder {
+    private static final String ACTION_A2DP_ACTIVE_DEVICE_CHANGED = "android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED";
+    private static volatile SpatialHost instance;
+
     private final Context context;
     private final android.content.SharedPreferences preferences;
     private final Handler handler=new Handler(Looper.getMainLooper());
@@ -18,12 +21,20 @@ final class SpatialHost extends Binder {
     private final Class<?> attributesClass;
     private final SpatialOutputPreference outputPreference;
     private final SpatialRenderer renderer;
+    private final Spatializer.OnSpatializerStateChangedListener spatializerListener=
+        new Spatializer.OnSpatializerStateChangedListener(){
+            @Override public void onSpatializerEnabledChanged(Spatializer s,boolean enabled){onExternalSpatialChange();}
+            @Override public void onSpatializerAvailableChanged(Spatializer s,boolean available){onExternalSpatialChange();}
+        };
     private volatile BluetoothProfile a2dp;
     private final BluetoothAdapter adapter;
     private BluetoothProfile profileProxy;
     private boolean profilePending;
     private BroadcastReceiver receiver;
     private boolean receiverRegistered;
+    private BroadcastReceiver routeReceiver;
+    private boolean routeReceiverRegistered;
+    private boolean spatializerRegistered;
     private volatile boolean closed;
     private boolean cleanupComplete;
     private final int appUid;
@@ -35,6 +46,8 @@ final class SpatialHost extends Binder {
     private boolean previousTracker;
     private int previousMode;
     private String lastStatus;
+
+    static SpatialHost current(){return instance;}
 
     static void install(Context context,android.content.SharedPreferences preferences)throws Exception {
         SpatialHost host=new SpatialHost(context,preferences);
@@ -49,12 +62,31 @@ final class SpatialHost extends Binder {
                 setResultExtras(result);setResultCode(1);
             }
         };
+        host.routeReceiver=new BroadcastReceiver(){
+            @Override public void onReceive(Context c,Intent intent){
+                if(host.closed||!ReloadLifecycle.isActive())return;
+                host.onExternalSpatialChange();
+            }
+        };
         try {
+            instance=host;
             context.registerReceiver(host.receiver,new IntentFilter(SpatialWire.ACTION),SpatialWire.PERMISSION,host.handler,Context.RECEIVER_EXPORTED);
             host.receiverRegistered=true;
+            IntentFilter routeFilter=new IntentFilter(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+            routeFilter.addAction(ACTION_A2DP_ACTIVE_DEVICE_CHANGED);
+            context.registerReceiver(host.routeReceiver,routeFilter,null,host.handler,Context.RECEIVER_EXPORTED);
+            host.routeReceiverRegistered=true;
+            try {
+                host.spatializer.addOnSpatializerStateChangedListener(context.getMainExecutor(),host.spatializerListener);
+                host.spatializerRegistered=true;
+            } catch (RuntimeException error) {
+                DiagnosticLog.w("HyperPods-X","Spatializer state listener unavailable",error);
+            }
             host.connectProfile();
             host.renderer.start();
+            host.notifyHub();
         } catch (RuntimeException error) {
+            if(instance==host)instance=null;
             host.close();
             throw error;
         }
@@ -63,7 +95,7 @@ final class SpatialHost extends Binder {
     private SpatialHost(Context c,android.content.SharedPreferences p)throws Exception {
         context=c;lastStatus=HookStrings.get(c,R.string.hook_motion_bridge_ready);preferences=p;audio=c.getSystemService(AudioManager.class);
         spatializer=audio.getSpatializer();outputPreference=new SpatialOutputPreference();attributesClass=outputPreference.attributesClass;
-        renderer=new SpatialRenderer(c,p,audio,spatializer,outputPreference);
+        renderer=new SpatialRenderer(c,p,audio,spatializer,outputPreference,this::notifyHub);
         appUid=c.getPackageManager().getPackageUid(SpatialWire.APP,0);
         attachInterface(null,SpatialWire.DESCRIPTOR);
         adapter=c.getSystemService(BluetoothManager.class).getAdapter();
@@ -77,9 +109,11 @@ final class SpatialHost extends Binder {
                     if(closed){adapter.closeProfileProxy(profile,proxy);return;}
                     profileProxy=proxy;a2dp=proxy;
                 }
+                notifyHub();
             }
             @Override public void onServiceDisconnected(int profile){
                 synchronized(SpatialHost.this){a2dp=null;if(!closed)stopAsync();}
+                notifyHub();
             }
         },BluetoothProfile.A2DP))profilePending=false;
     }
@@ -93,8 +127,19 @@ final class SpatialHost extends Binder {
         if(!activeAddress.isEmpty()||nativeController!=null)
             throw new IllegalStateException("Spatial session became active during reload");
         closed=true;
+        if(instance==this)instance=null;
         if(receiverRegistered){context.unregisterReceiver(receiver);receiverRegistered=false;}
         receiver=null;
+        if(routeReceiverRegistered){
+            try{context.unregisterReceiver(routeReceiver);}catch(IllegalArgumentException ignored){}
+            routeReceiverRegistered=false;
+        }
+        routeReceiver=null;
+        if(spatializerRegistered){
+            try{spatializer.removeOnSpatializerStateChangedListener(spatializerListener);}
+            catch(RuntimeException ignored){}
+            spatializerRegistered=false;
+        }
         stop();
         renderer.close();
         handler.removeCallbacksAndMessages(null);
@@ -103,7 +148,26 @@ final class SpatialHost extends Binder {
         profileProxy=null;a2dp=null;
         cleanupComplete=true;
     }
-    private void stopAsync(){if(!closed)handler.post(()->{synchronized(this){if(!closed)stop();}});}
+    private void stopAsync(){if(!closed)handler.post(()->{synchronized(this){if(!closed)stop();}notifyHub();});}
+    private void onExternalSpatialChange(){
+        if(closed)return;
+        try{renderer.sync();}catch(ReflectiveOperationException|RuntimeException error){
+            DiagnosticLog.w("HyperPods-X","Spatial renderer sync failed",error);
+        }
+        notifyHub();
+    }
+    private void notifyHub(){
+        if(closed)return;
+        HubHost hub=HubHost.current();
+        if(hub!=null)hub.requestSpatialRefresh();
+    }
+    private boolean isBoundAddress(String address){
+        if(!BluetoothAdapter.checkBluetoothAddress(address))return false;
+        HubHost hub=HubHost.current();
+        String hubAddress=hub==null?"":hub.address();
+        String bound=hubAddress.isEmpty()?preferences.getString("address",""):hubAddress;
+        return address.equalsIgnoreCase(bound);
+    }
     private Object attrs(String address)throws Exception {
         return outputPreference.a2dpDevice(address);
     }
@@ -113,15 +177,62 @@ final class SpatialHost extends Binder {
     private boolean routeMatches(String address){
         try {
             BluetoothProfile profile=a2dp;
-            if(profile==null)return false;
-            BluetoothDevice active=(BluetoothDevice)profile.getClass().getMethod("getActiveDevice").invoke(profile);
-            return active!=null&&address.equalsIgnoreCase(active.getAddress());
-        }catch(Exception error){return false;}
+            if(profile!=null){
+                BluetoothDevice active=(BluetoothDevice)profile.getClass().getMethod("getActiveDevice").invoke(profile);
+                if(active!=null)return address.equalsIgnoreCase(active.getAddress());
+            }
+        }catch(Exception ignored){}
+        return SpatialOutputPreference.isBoundMediaOutput(audio,address);
     }
     private boolean compatible(Object attr)throws Exception {
         return outputPreference.isEnabled(spatializer,attr);
     }
-    private synchronized Bundle execute(int code,Bundle request)throws Exception {
+    synchronized HubBundles.Spatial queryLocal(String address){
+        if(closed||cleanupComplete||!ReloadLifecycle.isActive())return HubBundles.Spatial.IDLE;
+        boolean capable=false,available=false,enabled=false;
+        try{
+            capable=spatializer.getImmersiveAudioLevel()!=Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE;
+            available=spatializer.isAvailable();
+            enabled=spatializer.isEnabled();
+        }catch(RuntimeException ignored){}
+        if(address==null||!isBoundAddress(address)){
+            return new HubBundles.Spatial(capable,available,enabled,false,false,true,false,-2,-2,!activeAddress.isEmpty(),false,lastStatus);
+        }
+        try{
+            Object attr=attrs(address);
+            boolean route=routeMatches(address);
+            boolean comp=compatible(attr);
+            boolean headAvailable=(Boolean)call("hasHeadTracker",new Class<?>[]{attributesClass},attr);
+            int actualMode=(Integer)call("getHeadTrackingMode",new Class<?>[0]);
+            int desiredMode=(Integer)call("getDesiredHeadTrackingMode",new Class<?>[0]);
+            return new HubBundles.Spatial(capable,available,enabled,route,comp,true,headAvailable,
+                actualMode,desiredMode,!activeAddress.isEmpty(),false,lastStatus);
+        }catch(Exception error){
+            DiagnosticLog.w("HyperPods-X","Local spatial query failed",error);
+            return new HubBundles.Spatial(capable,available,enabled,routeMatches(address),false,true,
+                false,-2,-2,!activeAddress.isEmpty(),false,lastStatus);
+        }
+    }
+    HubBundles.Spatial setFixedLocal(String address,boolean enabled)throws Exception {
+        synchronized(this){
+            if(closed||cleanupComplete||!ReloadLifecycle.isActive())throw new IllegalStateException(HookStrings.get(context,R.string.hook_motion_bridge_updated));
+            if(!ReloadLifecycle.canStartOperation())throw new IllegalStateException(HookStrings.get(context,R.string.hook_module_updating));
+            if(!isBoundAddress(address))throw new SecurityException(HookStrings.get(context,R.string.hook_bound_earbuds_only));
+            applyFixedLocked(address,attrs(address),enabled);
+            return queryLocal(address);
+        }
+    }
+    private void applyFixedLocked(String address,Object attr,boolean enabled)throws Exception {
+        if(!routeMatches(address))throw new IllegalStateException(HookStrings.get(context,R.string.hook_connect_and_select_output));
+        stop();
+        outputPreference.setEnabled(spatializer,attr,enabled);
+        if(enabled)call("setDesiredHeadTrackingMode",new Class<?>[]{int.class},-1);
+        renderer.sync();
+        lastStatus=enabled?HookStrings.get(context,R.string.hook_fixed_spatial_enabled):HookStrings.get(context,R.string.hook_spatial_disabled);
+    }
+    private Bundle execute(int code,Bundle request)throws Exception {
+        Bundle result;
+        synchronized(this){
         if(cleanupComplete){
             Bundle retired=new Bundle();
             retired.putBoolean("ok",false);
@@ -133,7 +244,7 @@ final class SpatialHost extends Binder {
         if((code==SpatialWire.START||code==SpatialWire.FIXED)&&!ReloadLifecycle.canStartOperation())
             throw new IllegalStateException(HookStrings.get(context, R.string.hook_module_updating));
         String address=request.getString("address","");
-        if(!BluetoothAdapter.checkBluetoothAddress(address)||!address.equalsIgnoreCase(preferences.getString("address","")))
+        if(!isBoundAddress(address))
             throw new SecurityException(HookStrings.get(context, R.string.hook_bound_earbuds_only));
         Object attr=attrs(address);
         if(code==SpatialWire.QUERY){
@@ -146,13 +257,7 @@ final class SpatialHost extends Binder {
             b.putBoolean("nativeActive",!activeAddress.isEmpty());b.putString("status",lastStatus);return b;
         }
         if(code==SpatialWire.FIXED){
-            if(!routeMatches(address))throw new IllegalStateException(HookStrings.get(context, R.string.hook_connect_and_select_output));
-            stop();
-            boolean enabled=request.getBoolean("enabled");
-            outputPreference.setEnabled(spatializer,attr,enabled);
-            if(enabled)call("setDesiredHeadTrackingMode",new Class<?>[]{int.class},-1);
-            renderer.sync();
-            lastStatus=enabled?HookStrings.get(context, R.string.hook_fixed_spatial_enabled):HookStrings.get(context, R.string.hook_spatial_disabled);
+            applyFixedLocked(address,attr,request.getBoolean("enabled"));
         }else if(code==SpatialWire.START){
             if(!routeMatches(address))throw new IllegalStateException(HookStrings.get(context, R.string.hook_earbuds_not_current_output));
             if(audio.getMode()!=AudioManager.MODE_NORMAL)throw new IllegalStateException(HookStrings.get(context, R.string.hook_tracking_paused_call));
@@ -195,7 +300,10 @@ final class SpatialHost extends Binder {
             sequence=next;lastPose=SystemClock.elapsedRealtime();
         }else if(code==SpatialWire.STOP){stop();}
         else throw new IllegalArgumentException(HookStrings.get(context, R.string.hook_unknown_bridge_command));
-        Bundle b=new Bundle();b.putBoolean("ok",true);b.putString("status",lastStatus);return b;
+        result=new Bundle();result.putBoolean("ok",true);result.putString("status",lastStatus);
+        }
+        if(code==SpatialWire.FIXED||code==SpatialWire.START||code==SpatialWire.STOP)notifyHub();
+        return result;
     }
     private final Runnable watchdog=new Runnable(){
         @Override public void run(){synchronized(SpatialHost.this){

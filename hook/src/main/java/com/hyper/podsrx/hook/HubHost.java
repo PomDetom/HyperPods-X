@@ -74,6 +74,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private final HostAacpSession hostSession;
     private final HostEarDetection earDetection;
     private final HostConversation hostConversation;
+    private final java.util.concurrent.ExecutorService spatialWorker =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "HyperPods-SpatialRefresh"));
     private final long started = SystemClock.elapsedRealtime();
     /** Hook results by process, from {@link Compatibility}. */
     private final java.util.concurrent.ConcurrentHashMap<String, Bundle> capabilities = new java.util.concurrent.ConcurrentHashMap<>();
@@ -102,6 +104,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private int wearSecondary = -1;
     private int earDetectionStatus = HubBundles.EAR_STATUS_WAITING_CONNECTION;
     private HubBundles.Conversation conversation = HubBundles.Conversation.IDLE;
+    private HubBundles.Spatial spatial = HubBundles.Spatial.IDLE;
+    private boolean spatialPending;
+    private boolean spatialRefreshQueued;
     private IBinder callback;
     private IBinder.DeathRecipient death;
     private PendingIntent popupCredential, controlTarget;
@@ -171,6 +176,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         host.sessionGeneration = host.hostSession.configure(host.hostOwned, host.address);
         host.earDetection.configure(host.hostOwned, host.earAutomation, host.address);
         host.hostConversation.configure(host.hostOwned, host.address);
+        if (host.hostOwned) host.requestSpatialRefresh();
         host.sight();
         host.publish();
         host.announceReady();
@@ -277,6 +283,118 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             || result.status == HubBundles.CommandResult.UNCHANGED;
     }
 
+    boolean submitPanelSpatial(String targetAddress, boolean enabled) {
+        return applySpatialFixed(targetAddress, enabled, null);
+    }
+
+    void requestSpatialRefresh() {
+        synchronized (this) {
+            if (closed || spatialRefreshQueued) return;
+            spatialRefreshQueued = true;
+        }
+        try {
+            spatialWorker.execute(this::runSpatialRefresh);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            synchronized (this) { spatialRefreshQueued = false; }
+        }
+    }
+
+    private void runSpatialRefresh() {
+        boolean changed = false;
+        boolean urgent = false;
+        while (true) {
+            String bound;
+            boolean pendingNow;
+            synchronized (this) {
+                if (closed) { spatialRefreshQueued = false; return; }
+                spatialRefreshQueued = false;
+                bound = hostOwned ? address : "";
+                pendingNow = spatialPending;
+            }
+            HubBundles.Spatial next = queryHostSpatial(bound, pendingNow);
+            synchronized (this) {
+                if (closed) return;
+                if (!spatial.sameContent(next)) {
+                    boolean prevAvail = spatial.bridge && spatial.capable && spatial.route;
+                    boolean nextAvail = next.bridge && next.capable && next.route;
+                    if (spatial.compatible != next.compatible || prevAvail != nextAvail) {
+                        urgent = true;
+                    }
+                    spatial = next;
+                    changed = true;
+                }
+                if (!spatialRefreshQueued) break;
+            }
+        }
+        if (urgent) publishImmediate();
+        else if (changed) publish();
+    }
+
+    private static HubBundles.Spatial queryHostSpatial(String bound, boolean pendingNow) {
+        if (bound == null || bound.isEmpty()) return HubBundles.Spatial.IDLE;
+        SpatialHost sh = SpatialHost.current();
+        if (sh == null) return HubBundles.Spatial.IDLE;
+        return withPending(sh.queryLocal(bound), pendingNow);
+    }
+
+    private static HubBundles.Spatial withPending(HubBundles.Spatial snapshot, boolean pendingNow) {
+        HubBundles.Spatial base = snapshot == null ? HubBundles.Spatial.IDLE : snapshot;
+        if (base.pending == pendingNow) return base;
+        return new HubBundles.Spatial(
+            base.capable, base.available, base.enabled, base.route, base.compatible,
+            base.bridge, base.headAvailable, base.actualMode, base.desiredMode,
+            base.nativeActive, pendingNow, base.status);
+    }
+
+    private boolean applySpatialFixed(String targetAddress, boolean enabled, Bundle errorOut) {
+        String bound;
+        synchronized (this) {
+            if (closed || !hostOwned || address.isEmpty() || spatialPending) {
+                if (errorOut != null) {
+                    errorOut.putString("status", HookStrings.get(context, R.string.hook_motion_bridge_updated));
+                }
+                return false;
+            }
+            if (targetAddress != null && !targetAddress.isEmpty() && !address.equalsIgnoreCase(targetAddress)) {
+                return false;
+            }
+            bound = address;
+            spatialPending = true;
+            spatial = withPending(spatial, true);
+        }
+        try {
+            SpatialHost sh = SpatialHost.current();
+            if (sh == null) {
+                throw new IllegalStateException(HookStrings.get(context, R.string.hook_motion_bridge_updated));
+            }
+            HubBundles.Spatial updated = sh.setFixedLocal(bound, enabled);
+            synchronized (this) {
+                spatialPending = false;
+                spatial = withPending(updated, false);
+            }
+            publishImmediate();
+            return true;
+        } catch (Throwable error) {
+            Throwable reason = error instanceof java.lang.reflect.InvocationTargetException && error.getCause() != null
+                ? error.getCause() : error;
+            DiagnosticLog.w(TAG, "Host spatial fixed update failed", reason);
+            String msg = reason.getMessage();
+            String statusText = msg != null && !msg.isEmpty() ? msg : reason.getClass().getSimpleName();
+            HubBundles.Spatial refreshed = queryHostSpatial(bound, false);
+            synchronized (this) {
+                spatialPending = false;
+                spatial = new HubBundles.Spatial(
+                    refreshed.capable, refreshed.available, refreshed.enabled,
+                    refreshed.route, refreshed.compatible, refreshed.bridge,
+                    refreshed.headAvailable, refreshed.actualMode, refreshed.desiredMode,
+                    refreshed.nativeActive, false, statusText);
+            }
+            publishImmediate();
+            if (errorOut != null) errorOut.putString("status", statusText);
+            return false;
+        }
+    }
+
     synchronized PendingIntent controlTarget() { return controlTarget; }
 
     /** Other hosts pull the snapshot here; it reads one volatile reference and never blocks. */
@@ -321,6 +439,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         unlinkCallback();
         earDetection.close();
         hostConversation.close();
+        spatialWorker.shutdownNow();
         hostSession.close();
         scan.close();
         lid.close();
@@ -550,6 +669,14 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     // State
 
     private void publish() {
+        publish(false);
+    }
+
+    private void publishImmediate() {
+        publish(true);
+    }
+
+    private void publish(boolean immediate) {
         HubBundles.State next;
         synchronized (this) {
             if (closed) return;
@@ -562,27 +689,47 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 : !confirmedModel.isEmpty() ? confirmedModel
                 : (address.equalsIgnoreCase(preferences.getString("address", ""))
                     ? nonNull(preferences.getString("panel_model", "")) : "");
+            HubBundles.Control publishedControl = control;
+            HubBundles.Spatial publishedSpatial = hostOwned ? withPending(spatial, spatialPending) : HubBundles.Spatial.IDLE;
+            if (hostOwned) {
+                publishedControl = new HubBundles.Control(
+                    control.connected, control.model, control.name, control.firmware,
+                    control.batteries, control.controls, control.ancPending, control.refreshUntil,
+                    control.audioRoute, publishedSpatial.compatible,
+                    publishedSpatial.bridge && publishedSpatial.capable && publishedSpatial.route,
+                    publishedSpatial.pending, control.wearCount);
+            }
             next = new HubBundles.State(address, ledger.getReadings(), lidState, model, effectiveModel,
-                control, callback != null, hostOwned, sessionGeneration, equalizer, pendingControls,
+                publishedControl, callback != null, hostOwned, sessionGeneration, equalizer, pendingControls,
                 pendingValues, adaptiveTarget, wearPrimary, wearSecondary, earDetectionStatus,
-                conversation, replace, scan.mode(),
+                conversation, publishedSpatial, replace, scan.mode(),
                 parser.broadcasts, parser.trusted, parser.candidates, parser.matches, started);
             state = next;
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) scheduleNotify();
-        else main.post(this::scheduleNotify);
+        Runnable dispatch = immediate ? this::notifyNow : this::scheduleNotify;
+        if (Looper.myLooper() == Looper.getMainLooper()) dispatch.run();
+        else main.post(dispatch);
     }
+
+    private final Runnable notifyTask = () -> {
+        notifyPending = false;
+        HubBundles.State current = state;
+        if (closed || current.sameContent(announced)) return;
+        announced = current;
+        notifyConsumers(current);
+    };
 
     private void scheduleNotify() {
         if (notifyPending || closed) return;
         notifyPending = true;
-        main.postDelayed(() -> {
-            notifyPending = false;
-            HubBundles.State current = state;
-            if (closed || current.sameContent(announced)) return;
-            announced = current;
-            notifyConsumers(current);
-        }, NOTIFY_WINDOW_MS);
+        main.postDelayed(notifyTask, NOTIFY_WINDOW_MS);
+    }
+
+    private void notifyNow() {
+        if (closed) return;
+        main.removeCallbacks(notifyTask);
+        notifyPending = false;
+        notifyTask.run();
     }
 
     private void notifyConsumers(HubBundles.State current) {
@@ -652,6 +799,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         wearPrimary = -1;
         wearSecondary = -1;
         conversation = HubBundles.Conversation.IDLE;
+        spatialPending = false;
     }
 
     private void bind(String next) {
@@ -665,6 +813,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         wearPrimary = -1;
         wearSecondary = -1;
         conversation = HubBundles.Conversation.IDLE;
+        spatial = HubBundles.Spatial.IDLE;
+        spatialPending = false;
         keys.forgetUnless(next);
         ledger.clear();
         alerts = notifier.restore(next);
@@ -694,6 +844,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         earDetection.onConnected(bound, wasReadback);
         hostConversation.onConnected(bound, wasReadback);
+        requestSpatialRefresh();
         sight();
         publish();
         scan.refresh();
@@ -827,6 +978,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         earDetection.onDisconnected();
         hostConversation.onDisconnected();
+        if (hostOwned) requestSpatialRefresh();
         sight();
         publish();
         scan.refresh();
@@ -849,6 +1001,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         earDetection.configure(owned, earAuto, bound);
         hostConversation.configure(owned, bound);
+        if (owned) requestSpatialRefresh();
         DiagnosticLog.i(TAG, "Host cleared state after headset unbonded");
         sight();
         publish();
@@ -971,6 +1124,20 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 response.putAll(state.toBundle());
                 return HubWire.OK;
             }
+            case HubWire.SET_SPATIAL_FIXED: {
+                synchronized (this) {
+                    if (closed || callback == null) return HubWire.DENIED;
+                }
+                boolean enabled = request.getBoolean("enabled", false);
+                Bundle error = new Bundle();
+                boolean ok = applySpatialFixed("", enabled, error);
+                response.putAll(state.toBundle());
+                if (!ok) {
+                    String err = error.getString("status", "");
+                    if (!err.isEmpty()) response.putString("status", err);
+                }
+                return ok ? HubWire.OK : HubWire.FAILED;
+            }
             default:
                 return HubWire.FAILED;
         }
@@ -987,6 +1154,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             if (hostOwned != mode.enabled) {
                 hostOwned = mode.enabled;
                 loseControl();
+                if (!hostOwned) spatial = HubBundles.Spatial.IDLE;
                 sessionGeneration = hostSession.configure(hostOwned, address);
                 DiagnosticLog.i(TAG, "Hub AACP ownership switched to " + (hostOwned ? "host" : "app")
                     + " (gen=" + sessionGeneration + ")");
@@ -999,6 +1167,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         earDetection.configure(owned, earAuto, bound);
         hostConversation.configure(owned, bound);
+        if (owned) requestSpatialRefresh();
         sight();
         publish();
         scan.refresh();

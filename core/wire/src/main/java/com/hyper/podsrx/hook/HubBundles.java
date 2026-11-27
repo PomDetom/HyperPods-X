@@ -395,6 +395,94 @@ public final class HubBundles {
         return out;
     }
 
+    /** SET_SPATIAL_FIXED, requesting host-owned fixed spatial audio toggle (off vs fixed). */
+    public static Bundle spatialFixedRequest(boolean enabled) {
+        Bundle out = new Bundle();
+        out.putBoolean("enabled", enabled);
+        return out;
+    }
+
+    /** Host-owned spatializer and output preference snapshot projected in {@link State}. */
+    public static final class Spatial {
+        public final boolean capable;
+        public final boolean available;
+        public final boolean enabled;
+        public final boolean route;
+        public final boolean compatible;
+        public final boolean bridge;
+        public final boolean headAvailable;
+        public final int actualMode;
+        public final int desiredMode;
+        public final boolean nativeActive;
+        public final boolean pending;
+        public final String status;
+
+        public static final Spatial IDLE = new Spatial(
+            false, false, false, false, false, false, false, -2, -2, false, false, "");
+
+        public Spatial(boolean capable, boolean available, boolean enabled, boolean route,
+                boolean compatible, boolean bridge, boolean headAvailable,
+                int actualMode, int desiredMode, boolean nativeActive, boolean pending, String status) {
+            this.capable = capable;
+            this.available = available;
+            this.enabled = enabled;
+            this.route = route;
+            this.compatible = compatible;
+            this.bridge = bridge;
+            this.headAvailable = headAvailable;
+            this.actualMode = actualMode;
+            this.desiredMode = desiredMode;
+            this.nativeActive = nativeActive;
+            this.pending = pending;
+            this.status = status == null ? "" : status;
+        }
+
+        public boolean sameContent(Spatial other) {
+            if (other == this) return true;
+            return other != null && capable == other.capable && available == other.available
+                && enabled == other.enabled && route == other.route && compatible == other.compatible
+                && bridge == other.bridge && headAvailable == other.headAvailable
+                && actualMode == other.actualMode && desiredMode == other.desiredMode
+                && nativeActive == other.nativeActive && pending == other.pending
+                && status.equals(other.status);
+        }
+
+        public Bundle toBundle() {
+            Bundle out = new Bundle();
+            out.putBoolean("capable", capable);
+            out.putBoolean("available", available);
+            out.putBoolean("enabled", enabled);
+            out.putBoolean("route", route);
+            out.putBoolean("compatible", compatible);
+            out.putBoolean("bridge", bridge);
+            out.putBoolean("headAvailable", headAvailable);
+            out.putInt("actualMode", actualMode);
+            out.putInt("desiredMode", desiredMode);
+            out.putBoolean("nativeActive", nativeActive);
+            out.putBoolean("pending", pending);
+            out.putString("status", status);
+            return out;
+        }
+
+        public static Spatial from(Bundle in) {
+            if (in == null) return IDLE;
+            return new Spatial(
+                in.getBoolean("capable"),
+                in.getBoolean("available"),
+                in.getBoolean("enabled"),
+                in.getBoolean("route"),
+                in.getBoolean("compatible"),
+                in.getBoolean("bridge"),
+                in.getBoolean("headAvailable"),
+                in.getInt("actualMode", -2),
+                in.getInt("desiredMode", -2),
+                in.getBoolean("nativeActive"),
+                in.getBoolean("pending"),
+                in.getString("status", "")
+            );
+        }
+    }
+
     /** Host-owned conversation awareness state projected in {@link State}. */
     public static final class Conversation {
         public final boolean active;
@@ -504,6 +592,8 @@ public final class HubBundles {
         public final int earDetectionStatus;
         /** Host-managed conversation awareness state. */
         public final Conversation conversation;
+        /** Host-managed fixed spatial audio & Spatializer snapshot. */
+        public final Spatial spatial;
         /** The hub owns the bound headset's popup in place of the ROM's. */
         public final boolean replaceSystemPopup;
         public final int scanMode;
@@ -569,6 +659,18 @@ public final class HubBundles {
                 int wearPrimary, int wearSecondary, int earDetectionStatus, Conversation conversation,
                 boolean replaceSystemPopup, int scanMode,
                 int broadcasts, int trusted, int candidates, int matches, long started) {
+            this(address, readings, lid, product, model, control, appAlive, hostOwned, sessionGeneration,
+                equalizer, pending, pendingValues, adaptiveTarget, wearPrimary, wearSecondary, earDetectionStatus,
+                conversation, Spatial.IDLE, replaceSystemPopup, scanMode, broadcasts, trusted, candidates, matches,
+                started);
+        }
+
+        public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
+                Control control, boolean appAlive, boolean hostOwned, long sessionGeneration, int[] equalizer,
+                int[] pending, Map<Integer, Integer> pendingValues, int adaptiveTarget,
+                int wearPrimary, int wearSecondary, int earDetectionStatus, Conversation conversation,
+                Spatial spatial, boolean replaceSystemPopup, int scanMode,
+                int broadcasts, int trusted, int candidates, int matches, long started) {
             this.address = address == null ? "" : address;
             this.readings = Collections.unmodifiableMap(new LinkedHashMap<>(readings));
             this.lid = lid;
@@ -589,6 +691,7 @@ public final class HubBundles {
             this.earDetectionStatus = earDetectionStatus >= EAR_STATUS_DISABLED && earDetectionStatus <= EAR_STATUS_READY
                 ? earDetectionStatus : EAR_STATUS_WAITING_CONNECTION;
             this.conversation = conversation == null ? Conversation.IDLE : conversation;
+            this.spatial = spatial == null ? Spatial.IDLE : spatial;
             this.replaceSystemPopup = replaceSystemPopup;
             this.scanMode = scanMode;
             this.broadcasts = broadcasts;
@@ -600,7 +703,7 @@ public final class HubBundles {
 
         public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1, "",
             Control.DISCONNECTED, false, false, 0L, null, new int[0], Collections.emptyMap(), -1,
-            -1, -1, EAR_STATUS_WAITING_CONNECTION, Conversation.IDLE, false, SCAN_OFF, 0, 0, 0, 0, 0);
+            -1, -1, EAR_STATUS_WAITING_CONNECTION, Conversation.IDLE, Spatial.IDLE, false, SCAN_OFF, 0, 0, 0, 0, 0);
 
         /** Equal but for reading refresh times, which consumers need not hear about. */
         public boolean sameContent(State other) {
@@ -613,6 +716,7 @@ public final class HubBundles {
                 && wearPrimary == other.wearPrimary && wearSecondary == other.wearSecondary
                 && earDetectionStatus == other.earDetectionStatus
                 && conversation.sameContent(other.conversation)
+                && spatial.sameContent(other.spatial)
                 && replaceSystemPopup == other.replaceSystemPopup
                 && scanMode == other.scanMode && started == other.started && control.sameContent(other.control)
                 && BatteryLedgerKt.content(readings).equals(BatteryLedgerKt.content(other.readings));
@@ -649,6 +753,7 @@ public final class HubBundles {
             out.putInt("wearSecondary", wearSecondary);
             out.putInt("earDetectionStatus", earDetectionStatus);
             out.putBundle("conversation", conversation.toBundle());
+            out.putBundle("spatial", spatial.toBundle());
             out.putBoolean("replaceSystemPopup", replaceSystemPopup);
             out.putInt("scanMode", scanMode);
             out.putInt("broadcasts", broadcasts);
@@ -679,6 +784,7 @@ public final class HubBundles {
                 in.getInt("wearPrimary", -1), in.getInt("wearSecondary", -1),
                 in.getInt("earDetectionStatus", EAR_STATUS_WAITING_CONNECTION),
                 Conversation.from(in.getBundle("conversation")),
+                Spatial.from(in.getBundle("spatial")),
                 in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
                 in.getInt("broadcasts"), in.getInt("trusted"), in.getInt("candidates"), in.getInt("matches"),
                 in.getLong("started"));
