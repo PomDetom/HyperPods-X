@@ -21,4 +21,16 @@ public final class NativeControlWire {
         boolean refreshing = audioRoute && now < readbackUntil && readbackUntil - now <= 5_000;
         return isCurrentTarget(target, bound, model, enabled, connected || refreshing, heartbeat, now);
     }
+
+    /** Identity and presentation eligibility for a bound headset with an active system audio route. */
+    public static boolean isCardTarget(String target, String bound, String model,
+            boolean enabled, boolean systemAudioConnected) {
+        return isSettingsTarget(target, bound, model, enabled) && systemAudioConnected;
+    }
+
+    /** Cold-start eligibility for the module's More Settings entry on a bound supported headset. */
+    public static boolean isSettingsTarget(String target, String bound, String model, boolean enabled) {
+        return target != null && bound != null && !bound.isEmpty() &&
+            target.equalsIgnoreCase(bound) && HeadsetModels.nativeControls(model) && enabled;
+    }
 }

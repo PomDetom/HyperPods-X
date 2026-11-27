@@ -43,6 +43,7 @@ object FrameworkBridge {
                 ?.putLong("app_foreground_at", System.currentTimeMillis())
                 // Known from an advertisement before the first session reports the model.
                 ?.putInt("panel_product", s.product)
+                ?.putString("panel_model", s.model)
                 ?.putBoolean("enabled", true)?.apply()
         }
     }

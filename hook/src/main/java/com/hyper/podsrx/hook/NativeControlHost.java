@@ -5,6 +5,8 @@ import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -43,13 +45,13 @@ final class NativeControlHost {
         Method stateRead = state.getDeclaredMethod("getAirPodsState", String.class, Context.class);
         Method providerCall = provider.getDeclaredMethod("call", String.class, String.class, Bundle.class);
         module.hook(identity).intercept(chain ->
-            host.matches((String) chain.getArg(0)) ? true : chain.proceed());
+            host.cardMatches((String) chain.getArg(0)) ? true : chain.proceed());
         module.hook(stateRead).intercept(chain ->
-            host.matches((String) chain.getArg(0)) ? host.state() : chain.proceed());
+            host.cardMatches((String) chain.getArg(0)) ? host.state() : chain.proceed());
         module.hook(providerCall).intercept(chain -> {
             if ("getAirpodsState".equals(chain.getArg(0))) {
                 Object original = chain.proceed();
-                if (!(original instanceof Bundle result) || !host.matches((String) chain.getArg(1))) return original;
+                if (!(original instanceof Bundle result) || !host.cardMatches((String) chain.getArg(1))) return original;
                 String[] values = host.state();
                 result.putString("modelName", TEMPLATE);
                 result.putString("connectState", "2");
@@ -64,13 +66,13 @@ final class NativeControlHost {
             BluetoothDevice device;
             try { device = request.getParcelable(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class); }
             catch (RuntimeException malformed) { return chain.proceed(); }
-            if (device == null || !host.matches(device.getAddress())) return chain.proceed();
+            if (device == null || !host.cardMatches(device.getAddress())) return chain.proceed();
             // Probe through the original read path, preserving BOTH its provider
             // permission and repository package/signature policy. Never execute
             // the original native send_command for this app-owned session.
             Object authorized = chain.proceed(new Object[] {"airpodsRepository", "get_state", new Bundle(request)});
             if (!(authorized instanceof Bundle)) return authorized;
-            Bundle answer = host.repository((String) chain.getArg(1), request);
+            Bundle answer = host.repository((String) chain.getArg(1), request, device.getAddress());
             return answer != null ? answer : chain.proceed();
         });
         host.register();
@@ -90,17 +92,47 @@ final class NativeControlHost {
         preferences.registerOnSharedPreferenceChangeListener(listener);
     }
 
-    private boolean matches(String address) {
+    static boolean isSystemAudioConnected(Context context, String address) {
+        if (context == null || address == null || address.isEmpty()) return false;
+        try {
+            AudioManager audio = context.getSystemService(AudioManager.class);
+            if (audio == null) return false;
+            for (AudioDeviceInfo device : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int type = device.getType();
+                if ((type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                     type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER) &&
+                    address.equalsIgnoreCase(device.getAddress())) {
+                    return true;
+                }
+            }
+            AudioDeviceInfo comm = audio.getCommunicationDevice();
+            return comm != null && (comm.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                comm.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET) &&
+                address.equalsIgnoreCase(comm.getAddress());
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+
+    private boolean livePresentation(String address) {
+        return ReloadLifecycle.isActive() && NativeControlWire.isPresentationTarget(address,
+            preferences.getString("address", ""), preferences.getString("panel_model", ""),
+            preferences.getBoolean("enabled", false), preferences.getBoolean("native_connected", false),
+            preferences.getBoolean("panel_audio_route", false), preferences.getLong("panel_readback_until", 0),
+            preferences.getLong("panel_heartbeat", -1), SystemClock.elapsedRealtime());
+    }
+
+    private boolean cardMatches(String address) {
         if (!ReloadLifecycle.isActive()) return false;
-        boolean matches = NativeControlWire.isPresentationTarget(address, preferences.getString("address", ""),
-            preferences.getString("panel_model", ""), preferences.getBoolean("enabled", false),
-            preferences.getBoolean("native_connected", false), preferences.getBoolean("panel_audio_route", false),
-            preferences.getLong("panel_readback_until", 0), preferences.getLong("panel_heartbeat", -1),
-            SystemClock.elapsedRealtime());
+        String bound = preferences.getString("address", "");
+        String model = preferences.getString("panel_model", "");
+        boolean enabled = preferences.getBoolean("enabled", false);
+        boolean audio = isSystemAudioConnected(context, address);
+        boolean live = livePresentation(address);
+        boolean matches = live || NativeControlWire.isCardTarget(address, bound, model, enabled, audio);
         String state = "matched=" + matches + " targetPresent=" + (address != null)
-            + " boundMatches=" + (address != null && address.equalsIgnoreCase(preferences.getString("address", "")))
-            + " model=" + preferences.getString("panel_model", "")
-            + " enabled=" + preferences.getBoolean("enabled", false)
+            + " boundMatches=" + (address != null && address.equalsIgnoreCase(bound))
+            + " model=" + model + " enabled=" + enabled + " audio=" + audio + " live=" + live
             + " connected=" + preferences.getBoolean("native_connected", false)
             + " heartbeatFresh=" + (SystemClock.elapsedRealtime() - preferences.getLong("panel_heartbeat", -1) <= 30000);
         if (!state.equals(lastTargetDiagnostic)) {
@@ -125,12 +157,13 @@ final class NativeControlHost {
         return value >= 0 && value <= 100 ? Integer.toString(value) : "-";
     }
 
-    private Bundle repository(String action, Bundle request) {
+    private Bundle repository(String action, Bundle request, String targetAddress) {
         String key = request.getString("extra_key", "");
         Bundle result = new Bundle(request);
         if ("check_feature_support".equals(action)) {
             // In particular ConnectL2cap remains disabled for this app-owned device.
-            result.putBoolean("extra_feature_support", "NoiseControl".equals(key) && preferences.getBoolean("panel_anc_available", false));
+            result.putBoolean("extra_feature_support", "NoiseControl".equals(key) &&
+                livePresentation(targetAddress) && preferences.getBoolean("panel_anc_available", false));
             return result;
         }
         if ("get_state".equals(action)) {
@@ -196,7 +229,7 @@ final class NativeControlHost {
         // The app hands this over when it joins the hub; it outlives the app's process.
         PendingIntent callback = hub == null ? null : hub.controlTarget();
         String registeredAddress = preferences.getString("address", "");
-        if (callback == null || !matches(registeredAddress) || !preferences.getBoolean("native_connected", false) ||
+        if (callback == null || !livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false) ||
             preferences.getLong("panel_readback_until", 0) != 0) return false;
         try {
             callback.send(context, 0, new Intent().putExtra("address", registeredAddress)
@@ -220,7 +253,7 @@ final class NativeControlHost {
         try {
             context.getContentResolver().notifyChange(STATE, null, false);
             String address = preferences.getString("address", "");
-            if (!matches(address)) return;
+            if (!cardMatches(address)) return;
             for (String key : new String[] {"air_anc", "air_wear_state_format"}) {
                 String value = read(key);
                 if (value == null || value.isEmpty()) continue;

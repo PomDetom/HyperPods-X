@@ -102,6 +102,7 @@ object DeviceRepository {
         keys = SecureKeys(app)
         val p = app.getSharedPreferences("app", Context.MODE_PRIVATE)
         update { it.copy(address = p.getString("address", "")!!, name = p.getString("name", "AirPods")!!,
+            model = p.getString("model", "")!!,
             popupEnabled = p.getBoolean("popup",true), earAutomation = p.getBoolean("earAutomation",false),connectionPopup=p.getBoolean("connectionPopup",true),autoConnect=p.getBoolean("autoConnect",true),nativePopup=p.getBoolean("nativePopup",true),batteryAlerts=p.getBoolean("batteryAlerts",true),product=p.getInt("product",-1)) }
         // The case advertises its status even with the lid closed, so readings are never restored from disk.
         app.deleteSharedPreferences("battery_history")
@@ -158,7 +159,7 @@ object DeviceRepository {
     @Suppress("MissingPermission")
     fun bind(device: BluetoothDevice) {
         if (state.value.running) stop()
-        app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putString("address",device.address).putString("name",device.name ?: "AirPods").remove("product").apply()
+        app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putString("address",device.address).putString("name",device.name ?: "AirPods").remove("model").remove("product").apply()
         update { PodsState(name=device.name ?: "AirPods", address=device.address,framework=it.framework,frameworkApi=it.frameworkApi,popupEnabled=it.popupEnabled,earAutomation=it.earAutomation,connectionPopup=it.connectionPopup,autoConnect=it.autoConnect,nativePopup=it.nativePopup,batteryAlerts=it.batteryAlerts) }
         refreshLocalName()
         FrameworkBridge.publish()
@@ -194,6 +195,11 @@ object DeviceRepository {
     fun product(id:Int) {
         if(state.value.product==id)return
         app.getSharedPreferences("app",0).edit().putInt("product",id).apply();update{it.copy(product=id)};FrameworkBridge.publish()
+    }
+    /** Persists the confirmed AACP model number across App stops and host restarts. */
+    fun model(value:String) {
+        if(value.isBlank()||state.value.model==value)return
+        app.getSharedPreferences("app",0).edit().putString("model",value).apply();update{it.copy(model=value)};FrameworkBridge.publish()
     }
     fun setEarAutomation(enabled:Boolean) {
         app.getSharedPreferences("app",0).edit().putBoolean("earAutomation",enabled).apply(); update{it.copy(earAutomation=enabled)}

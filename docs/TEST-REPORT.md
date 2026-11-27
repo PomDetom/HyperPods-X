@@ -4,6 +4,18 @@
 
 ---
 
+## AACP 宿主迁移第二阶段：融合设备中心卡片与“更多设置”（2026-11-27）
+
+按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第二阶段完成融合设备中心展示身份、“更多设置”冷启动与 AACP 实时控制门控的解耦。
+
+- **实现范围**：
+  - [DeviceRepository](../app/src/main/java/com/hyper/podsrx/device/DeviceRepository.kt)、[FrameworkBridge](../app/src/main/java/com/hyper/podsrx/device/FrameworkBridge.kt)、[HubBundles](../core/wire/src/main/java/com/hyper/podsrx/hook/HubBundles.java)、[HubHost](../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java) 与 [HubReader](../hook/src/main/java/com/hyper/podsrx/hook/HubReader.java) 持久化并保留已确认型号（`panel_model` / `State.model`），在 App 停止或宿主重启后继续有效。
+  - [NativeControlWire](../core/wire/src/main/java/com/hyper/podsrx/hook/NativeControlWire.java) 新增 `isCardTarget` 与 `isSettingsTarget`，[NativeControlHost](../hook/src/main/java/com/hyper/podsrx/hook/NativeControlHost.java) 与 [NativeControlPanelAdapter](../hook/src/main/java/com/hyper/podsrx/hook/NativeControlPanelAdapter.java) 在系统音频活跃时维持型号渲染图与 Hub 电量展示，实时降噪/空间音频控制仍由 `livePresentation` 与回读状态门控；[NativeSettingsAdapter](../hook/src/main/java/com/hyper/podsrx/hook/NativeSettingsAdapter.java) 与 [MainActivity](../app/src/main/java/com/hyper/podsrx/MainActivity.kt) 移除心跳与连接态门控并忽略地址大小写差异。
+- **构建与单测门禁**：`core:protocol:test`（126 项）、`core:wire:testDebugUnitTest`（13 项）、`app:testDebugUnitTest`（110 项）、`:hook:compileDebugJavaWithJavac` 与 `:app:assembleDeviceTest` 全部通过。
+- **真机验收（Xiaomi 17 Pro `OS4.0.6.0.XBLCNXM` / AirPods 5 `A3441`）**：通过。AACP 未就绪时融合设备中心正常展示已确认型号渲染图与 Hub 电量，实时控制按钮保持会话可用性判定，点击“更多设置”可直接冷启动 `DeviceSettingsActivity`。
+
+---
+
 ## AACP 宿主迁移第一阶段：真机基线与会话选型（2026-11-27）
 
 按 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md) 第一阶段要求完成宿主环境检查、`BluetoothExtension.apk` 静态分析、AirPods 5 实机建连基线采集，并确认采用 **方案 B（Hub 自建 BR/EDR L2CAP `PSM 0x1001` 会话）**。

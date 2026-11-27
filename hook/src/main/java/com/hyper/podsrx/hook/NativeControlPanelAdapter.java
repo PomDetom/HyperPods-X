@@ -156,8 +156,8 @@ final class NativeControlPanelAdapter {
             try {
                 Object info = chain.getArg(0);
                 String target = info == null ? null : (String) adapter.address.get(info);
-                if (adapter.freshTarget(target)) {
-                    View detail = (View) chain.getThisObject();
+                View detail = (View) chain.getThisObject();
+                if (adapter.cardTarget(detail.getContext(), target)) {
                     int icon = detail.getResources().getIdentifier("circulate_airpods_headset_icon", "drawable",
                         detail.getContext().getPackageName());
                     if (icon != 0) return icon;
@@ -174,7 +174,7 @@ final class NativeControlPanelAdapter {
                 View detail = (View) chain.getThisObject();
                 Object info = adapter.deviceInfo.invoke(detail);
                 String target = info == null ? null : (String) adapter.address.get(info);
-                if (adapter.freshTarget(target)) adapter.applyCardArtwork(detail);
+                if (adapter.cardTarget(detail.getContext(), target)) adapter.applyCardArtwork(detail);
             } catch (ReflectiveOperationException | PackageManager.NameNotFoundException | RuntimeException error) {
                 DiagnosticLog.w("HyperPods-X", "Native headset card artwork unavailable", error);
             }
@@ -259,6 +259,15 @@ final class NativeControlPanelAdapter {
                 DiagnosticLog.w("HyperPods-X", "Native headset acknowledgment refresh unavailable", error);
             }
         }
+    }
+
+    private boolean cardTarget(Context context, String target) {
+        if (!active()) return false;
+        String bound = preferences.getString("address", "");
+        String model = preferences.getString("panel_model", "");
+        boolean enabled = preferences.getBoolean("enabled", false);
+        return freshTarget(target) || NativeControlWire.isCardTarget(target, bound, model, enabled,
+            NativeControlHost.isSystemAudioConnected(context, target));
     }
 
     private boolean fresh(String target) {
@@ -465,7 +474,7 @@ final class NativeControlPanelAdapter {
         if (detailType.isInstance(view)) {
             refresh(view);
             Object info = deviceInfo.invoke(view);
-            boolean bound = info != null && freshTarget((String) address.get(info));
+            boolean bound = info != null && cardTarget(view.getContext(), (String) address.get(info));
             boolean applied = false;
             if (bound) {
                 try { applied = applyCardArtwork(view); }

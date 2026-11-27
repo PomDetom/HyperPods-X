@@ -170,7 +170,7 @@ final class HubReader implements SharedPreferences {
             case "native_box": case "native_box_history": return level(s.readings, 8);
             case "native_charging": return (charging(s.readings, 4) ? 1 : 0) | (charging(s.readings, 2) ? 2 : 0) | (charging(s.readings, 8) ? 4 : 0);
             case "widget_headset": return WidgetDriver.headsetLevel(s.readings);
-            case "panel_model": return c.model;
+            case "panel_model": return !c.model.isEmpty() ? c.model : s.model;
             case "panel_product": return s.product;
             case "panel_anc": return c.control(0x0d, 0);
             case "panel_anc_available": return c.controls.containsKey(0x0d);

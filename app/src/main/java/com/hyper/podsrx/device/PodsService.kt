@@ -207,6 +207,7 @@ class PodsService: Service() {
             }
             is Event.Information -> {
                 DeviceRepository.update{it.copy(name=event.name,model=event.model,firmware=event.firmware)}
+                DeviceRepository.model(event.model)
                 DeviceRepository.log(strings(R.string.model_firmware_log, event.model, event.firmware))
             }
             is Event.Keys -> {

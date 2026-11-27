@@ -22,7 +22,7 @@ open class MainActivity:ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val requested=intent.getStringExtra("device_address")
-        if(externalSettings&&requested!=null&&requested!=DeviceRepository.state.value.address){finish();return}
+        if(externalSettings&&requested!=null&&!requested.equals(DeviceRepository.state.value.address,ignoreCase=true)){finish();return}
         setContent {HyperPodsScreen(externalSettings,initialPage=intent.getStringExtra("page"),onConnect={connect()},onOverlay={
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:${packageName}")))
         },onSystemBluetooth={openSystemBluetooth()},onFinish={finish()})}

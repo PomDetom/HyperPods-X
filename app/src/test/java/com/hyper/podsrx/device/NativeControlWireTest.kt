@@ -58,4 +58,24 @@ class NativeControlWireTest {
         assertFalse(presentation(heartbeat = 2001))
         assertFalse(presentation(now = 32_000, until = 33_000))
     }
+
+    @Test fun cardPresentationWorksOfflineWithActiveSystemAudio() {
+        assertTrue(NativeControlWire.isCardTarget(bound.lowercase(), bound, "A3441", true, true))
+        assertTrue(NativeControlWire.isCardTarget(bound, bound, "A3065", true, true))
+        assertFalse(NativeControlWire.isCardTarget(bound, bound, "A3441", true, false))
+        assertFalse(NativeControlWire.isCardTarget(bound, bound, "A3057", true, true))
+        assertFalse(NativeControlWire.isCardTarget("AA:BB:CC:DD:EE:02", bound, "A3441", true, true))
+        assertFalse(NativeControlWire.isCardTarget(bound, bound, "A3441", false, true))
+        assertFalse(NativeControlWire.isCardTarget(bound, "", "A3441", true, true))
+    }
+
+    @Test fun moreSettingsColdStartRequiresBoundSupportedModelAndEnabled() {
+        assertTrue(NativeControlWire.isSettingsTarget(bound.lowercase(), bound, "A3441", true))
+        assertTrue(NativeControlWire.isSettingsTarget(bound, bound, "A3065", true))
+        assertFalse(NativeControlWire.isSettingsTarget(bound, bound, "", true))
+        assertFalse(NativeControlWire.isSettingsTarget(bound, bound, "A3057", true))
+        assertFalse(NativeControlWire.isSettingsTarget("AA:BB:CC:DD:EE:02", bound, "A3441", true))
+        assertFalse(NativeControlWire.isSettingsTarget(bound, bound, "A3441", false))
+        assertFalse(NativeControlWire.isSettingsTarget(null, bound, "A3441", true))
+    }
 }

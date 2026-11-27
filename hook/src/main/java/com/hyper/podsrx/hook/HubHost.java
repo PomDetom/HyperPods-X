@@ -82,6 +82,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private HubBundles.Control control = HubBundles.Control.DISCONNECTED;
     /** Written under the lock, read anywhere. */
     private volatile String address;
+    private String confirmedModel = "";
     private int product = -1;
     private IBinder callback;
     private IBinder.DeathRecipient death;
@@ -154,6 +155,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         keys = new KeyVault(context);
         address = preferences.getString("address", "");
         if (address.isEmpty()) address = keys.address();
+        if (!address.isEmpty() && address.equalsIgnoreCase(preferences.getString("address", ""))) {
+            confirmedModel = nonNull(preferences.getString("panel_model", ""));
+        }
         scan = new ScanEngine(context, this);
         widget = new WidgetDriver(context);
         notifier = new BatteryNotifier(context);
@@ -474,8 +478,13 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             Boolean open = lid.open();
             int lidState = open == null ? HubBundles.LID_UNKNOWN : open ? HubBundles.LID_OPEN : HubBundles.LID_CLOSED;
             int model = product >= 0 ? product : preferences.getInt("panel_product", -1);
-            next = new HubBundles.State(address, ledger.getReadings(), lidState, model, control, callback != null, replace,
-                scan.mode(), parser.broadcasts, parser.trusted, parser.candidates, parser.matches, started);
+            String effectiveModel = !control.model.isEmpty() ? control.model
+                : !confirmedModel.isEmpty() ? confirmedModel
+                : (address.equalsIgnoreCase(preferences.getString("address", ""))
+                    ? nonNull(preferences.getString("panel_model", "")) : "");
+            next = new HubBundles.State(address, ledger.getReadings(), lidState, model, effectiveModel,
+                control, callback != null, replace, scan.mode(), parser.broadcasts, parser.trusted,
+                parser.candidates, parser.matches, started);
             state = next;
         }
         if (Looper.myLooper() == Looper.getMainLooper()) scheduleNotify();
@@ -559,6 +568,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private void bind(String next) {
         if (next == null || next.isEmpty() || next.equalsIgnoreCase(address)) return;
         address = next;
+        confirmedModel = "";
         keys.forgetUnless(next);
         ledger.clear();
         alerts = notifier.restore(next);
@@ -600,6 +610,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                     if (callback == null) return HubWire.DENIED;
                     if (control.connected && !next.connected) controlLostAt = SystemClock.elapsedRealtime();
                     control = next;
+                    if (!next.model.isEmpty()) confirmedModel = next.model;
                     ledger.apply(next.batteries, true, true, SystemClock.elapsedRealtime());
                 }
                 sight();
@@ -642,6 +653,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 return HubWire.FAILED;
         }
     }
+
+    private static String nonNull(String value) { return value == null ? "" : value; }
 
     private synchronized int setAlias(HubBundles.Alias alias, Bundle response) {
         if (closed || callback == null || alias.address.isEmpty() || !address.equalsIgnoreCase(alias.address)) {

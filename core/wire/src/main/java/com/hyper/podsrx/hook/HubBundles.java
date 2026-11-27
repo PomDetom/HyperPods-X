@@ -293,6 +293,8 @@ public final class HubBundles {
         public final Map<Integer, Reading> readings;
         public final int lid;
         public final int product;
+        /** Confirmed AACP model number, retained across App stops when known. */
+        public final String model;
         /** The latest PUSH_CONTROL; {@link Control#DISCONNECTED} while the app is dead. */
         public final Control control;
         /** Whether the app's callback binder is alive. */
@@ -307,11 +309,19 @@ public final class HubBundles {
         public State(String address, Map<Integer, Reading> readings, int lid, int product, Control control,
                 boolean appAlive, boolean replaceSystemPopup, int scanMode,
                 int broadcasts, int trusted, int candidates, int matches, long started) {
+            this(address, readings, lid, product, control == null ? "" : control.model, control,
+                appAlive, replaceSystemPopup, scanMode, broadcasts, trusted, candidates, matches, started);
+        }
+
+        public State(String address, Map<Integer, Reading> readings, int lid, int product, String model,
+                Control control, boolean appAlive, boolean replaceSystemPopup, int scanMode,
+                int broadcasts, int trusted, int candidates, int matches, long started) {
             this.address = address == null ? "" : address;
             this.readings = Collections.unmodifiableMap(new LinkedHashMap<>(readings));
             this.lid = lid;
             this.product = product;
             this.control = control == null ? Control.DISCONNECTED : control;
+            this.model = model == null || model.isEmpty() ? this.control.model : model;
             this.appAlive = appAlive;
             this.replaceSystemPopup = replaceSystemPopup;
             this.scanMode = scanMode;
@@ -322,14 +332,15 @@ public final class HubBundles {
             this.started = started;
         }
 
-        public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1,
+        public static final State EMPTY = new State("", Collections.emptyMap(), LID_UNKNOWN, -1, "",
             Control.DISCONNECTED, false, false, SCAN_OFF, 0, 0, 0, 0, 0);
 
         /** Equal but for reading refresh times, which consumers need not hear about. */
         public boolean sameContent(State other) {
             if (other == this) return true;
             return other != null && address.equals(other.address) && lid == other.lid && product == other.product
-                && appAlive == other.appAlive && replaceSystemPopup == other.replaceSystemPopup
+                && model.equals(other.model) && appAlive == other.appAlive
+                && replaceSystemPopup == other.replaceSystemPopup
                 && scanMode == other.scanMode && started == other.started && control.sameContent(other.control)
                 && BatteryLedgerKt.content(readings).equals(BatteryLedgerKt.content(other.readings));
         }
@@ -346,6 +357,7 @@ public final class HubBundles {
             out.putBundle("readings", HubBundles.readings(readings));
             out.putInt("lid", lid);
             out.putInt("product", product);
+            out.putString("model", model);
             out.putBundle("control", control.toBundle());
             out.putBoolean("appAlive", appAlive);
             out.putBoolean("replaceSystemPopup", replaceSystemPopup);
@@ -360,9 +372,10 @@ public final class HubBundles {
 
         public static State from(Bundle in) {
             if (in == null) return EMPTY;
+            Control control = Control.from(in.getBundle("control"));
             return new State(in.getString("address"), HubBundles.readings(in.getBundle("readings")),
-                in.getInt("lid", LID_UNKNOWN), in.getInt("product", -1), Control.from(in.getBundle("control")),
-                in.getBoolean("appAlive"), in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
+                in.getInt("lid", LID_UNKNOWN), in.getInt("product", -1), in.getString("model", control.model),
+                control, in.getBoolean("appAlive"), in.getBoolean("replaceSystemPopup"), in.getInt("scanMode", SCAN_OFF),
                 in.getInt("broadcasts"), in.getInt("trusted"), in.getInt("candidates"), in.getInt("matches"),
                 in.getLong("started"));
         }

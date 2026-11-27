@@ -83,12 +83,13 @@ public class HubBundlesTest {
 
     @Test public void stateSurvivesTheTrip() {
         HubBundles.State state = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
-            0x2720, HubBundles.Control.DISCONNECTED, true, true, HubBundles.SCAN_IDLE, 10, 8, 6, 4, 777L);
+            0x2720, "A3065", HubBundles.Control.DISCONNECTED, true, true, HubBundles.SCAN_IDLE, 10, 8, 6, 4, 777L);
         HubBundles.State read = HubBundles.State.from(parcel(state.toBundle()));
         assertEquals(state.address, read.address);
         assertEquals(readings(), read.readings);
         assertEquals(HubBundles.LID_OPEN, read.lid);
         assertEquals(0x2720, read.product);
+        assertEquals("A3065", read.model);
         assertTrue(read.appAlive);
         assertFalse(read.controlAlive());
         assertTrue(read.replaceSystemPopup);
@@ -96,6 +97,21 @@ public class HubBundlesTest {
         assertEquals(10, read.broadcasts);
         assertEquals(4, read.matches);
         assertEquals(777L, read.started);
+    }
+
+    @Test public void stateModelFallsBackToControlModelAndTracksChanges() {
+        HubBundles.Control control = new HubBundles.Control(true, "A3441", "AirPods", "90",
+            List.of(), Map.of(), false, 0L, true, false, false, false, 0);
+        HubBundles.State fromControl = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, control, true, false, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 5L);
+        assertEquals("A3441", fromControl.model);
+        assertEquals("A3441", HubBundles.State.from(parcel(fromControl.toBundle())).model);
+
+        HubBundles.State offline = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", HubBundles.Control.DISCONNECTED, false, false, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 5L);
+        HubBundles.State unknown = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "", HubBundles.Control.DISCONNECTED, false, false, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 5L);
+        assertFalse(offline.sameContent(unknown));
     }
 
     @Test public void helloCarriesTheCallbackBinder() {

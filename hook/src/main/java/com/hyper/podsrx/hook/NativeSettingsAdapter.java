@@ -22,6 +22,7 @@ final class NativeSettingsAdapter {
                 if (address != null) {
                     Application context = (Application) application.invoke(null);
                     if (context != null) {
+                        DiagnosticLog.i("HyperPods-X", "Opening module headset settings from native card");
                         context.startActivity(new Intent()
                             .setClassName(NativeControlWire.APP, NativeControlWire.APP + ".DeviceSettingsActivity")
                             .putExtra("device_address", address)
@@ -37,12 +38,9 @@ final class NativeSettingsAdapter {
     }
 
     private static String target(BluetoothDevice device, SharedPreferences preferences) {
-        long age = SystemClock.elapsedRealtime() - preferences.getLong("panel_heartbeat", -1);
         String address = preferences.getString("address", "");
-        if (!ReloadLifecycle.isActive() || device == null || address == null || address.isEmpty() || age < 0 || age > 30000 ||
-            !preferences.getBoolean("enabled", false) || !preferences.getBoolean("native_connected", false) ||
-            !HeadsetModels.nativeControls(preferences.getString("panel_model", "")) ||
-            !address.equalsIgnoreCase(device.getAddress())) return null;
-        return address;
+        if (!ReloadLifecycle.isActive() || device == null) return null;
+        return NativeControlWire.isSettingsTarget(device.getAddress(), address,
+            preferences.getString("panel_model", ""), preferences.getBoolean("enabled", false)) ? address : null;
     }
 }
