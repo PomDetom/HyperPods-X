@@ -236,7 +236,6 @@ internal fun IosSettingsScreen(
                                                     }
                                                     SideEffect { headerScrollStates[entryKey] = scrollState }
                                                     DisposableEffect(entryKey) {
-                                                        if (page == "spatial") PodsService.spatialRefresh()
                                                         onDispose { if (page == "spatial") PodsService.spatialCancelCalibration() }
                                                     }
                                                     val hostPadding = LocalSettingsBodyPadding.current

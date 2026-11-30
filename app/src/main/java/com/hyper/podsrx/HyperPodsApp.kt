@@ -28,6 +28,7 @@ class HyperPodsApp : Application() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.deleteNotificationChannel("lid")
         manager.deleteNotificationChannel("lid_alerts")
+        manager.deleteNotificationChannel("connection")
         manager.createNotificationChannel(NotificationChannel(HubWire.ALERT_CHANNEL, "电量提醒", NotificationManager.IMPORTANCE_HIGH))
         val lidChannel = NotificationChannel(HubWire.LID_CHANNEL, getString(R.string.notification_channel_lid), NotificationManager.IMPORTANCE_HIGH).apply {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC

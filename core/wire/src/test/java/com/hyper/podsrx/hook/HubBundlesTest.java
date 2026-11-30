@@ -265,7 +265,7 @@ public class HubBundlesTest {
     @Test public void helloCarriesTheCallbackBinder() {
         Binder callback = new Binder();
         HubBundles.Hello read = HubBundles.Hello.from(parcel(
-            new HubBundles.Hello(HubWire.VERSION, callback, "AA:BB:CC:DD:EE:FF", null, null).toBundle()));
+            new HubBundles.Hello(HubWire.VERSION, callback, "AA:BB:CC:DD:EE:FF", null).toBundle()));
         assertEquals(HubWire.VERSION, read.version);
         assertSame(callback, read.callback);
         assertEquals("AA:BB:CC:DD:EE:FF", read.address);
@@ -273,7 +273,7 @@ public class HubBundlesTest {
 
     @Test public void lidPopupResultsSurviveTheTrip() {
         for (int popup : new int[] {HubBundles.LID_POPUP_SILENT, HubBundles.LID_POPUP_NATIVE,
-                HubBundles.LID_POPUP_DESKTOP_CARD, HubBundles.LID_POPUP_NOTIFICATION}) {
+                HubBundles.LID_POPUP_NOTIFICATION}) {
             Bundle read = parcel(HubBundles.lid(HubBundles.LID_EVENT_OPENED, popup));
             assertEquals(HubBundles.LID_EVENT_OPENED, read.getInt("event"));
             assertEquals(popup, HubBundles.lidPopup(read));
@@ -289,14 +289,6 @@ public class HubBundlesTest {
         assertEquals(HubBundles.LID_POPUP_NATIVE, HubBundles.lidPopup(parcel(legacy)));
         legacy.putInt("popup", -1);
         assertEquals(HubBundles.LID_POPUP_SILENT, HubBundles.lidPopup(parcel(legacy)));
-    }
-
-    @Test public void keysSurviveTheTrip() {
-        byte[] irk = new byte[16], enc = new byte[16];
-        irk[0] = 1; enc[15] = 2;
-        HubBundles.Keys read = HubBundles.Keys.from(parcel(new HubBundles.Keys("AA", irk, enc).toBundle()));
-        assertArrayEquals(irk, read.irk);
-        assertArrayEquals(enc, read.enc);
     }
 
     @Test public void refreshTimesAreNotAChange() {
@@ -339,9 +331,6 @@ public class HubBundlesTest {
     }
 
     @Test public void spatialSnapshotAndRequestSurviveTheTrip() {
-        Bundle req = parcel(HubBundles.spatialFixedRequest(true));
-        assertTrue(req.getBoolean("enabled"));
-
         HubBundles.Spatial spatial = new HubBundles.Spatial(
             true, true, true, true, true, true, false, -1, -1, false, true, "Fixed spatial audio enabled");
         HubBundles.State state = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,

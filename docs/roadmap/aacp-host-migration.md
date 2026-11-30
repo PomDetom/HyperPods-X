@@ -2,7 +2,7 @@
 
 首次绑定和启用宿主后，由 `com.xiaomi.bluetooth` 中的 HyperPods-X 运行时独立管理已绑定耳机的 AACP。开机解锁后无需打开 App，入耳联动、系统面板控制、对话感知和空间音频运行时即可随有效连接工作。App 负责配置、试听、校准入口和诊断。App 发出的耳机设置请求经 Binder 交给宿主会话，读到耳机回报后更新界面。蓝牙别名和系统 Spatializer 设置走对应的 Android 接口。
 
-当前连接所有者和系统集成见 [当前架构](../ARCHITECTURE.md)。本路线的真机交接仍待验证，所有权选择记入 [AACP 所有权 Note](../../.agents/notes/proposed/architecture/2026-11-26-aacp-session-ownership.md)。
+当前连接所有者和系统集成见 [当前架构](../ARCHITECTURE.md)。1–11 阶段已全部实施并通过真机验收，所有权决策见 [AACP 所有权 Note](../../.agents/notes/implemented/architecture/2026-11-26-aacp-session-ownership.md)。
 
 ## 迁移范围
 

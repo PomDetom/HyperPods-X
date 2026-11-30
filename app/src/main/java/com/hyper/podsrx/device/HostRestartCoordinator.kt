@@ -95,7 +95,6 @@ object HostRestartCoordinator {
                     val waiting = targets.filter { target -> target.host.service != null &&
                         after.none { it.uid == target.uid && it.name == target.host.pkg } }.map { it.host.pkg }
                     FrameworkBridge.publish()
-                    PodsService.spatialRefresh()
                     HostReloadCoordinator.onServiceBound(service)
                     val stopped = if (previous.isEmpty()) text(R.string.no_old_scope_processes) else text(R.string.old_scope_processes_stopped)
                     finish(when {

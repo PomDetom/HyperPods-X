@@ -456,8 +456,6 @@ private fun LazyListScope.ConnectionSettings(state: PodsState, onConnect: () -> 
             InfoRow(strings(R.string.status), if (state.connected) strings(R.string.connected) else strings(R.string.not_connected))
             ToggleRow(strings(R.string.auto_connect), strings(R.string.auto_connect_description), state.autoConnect,
                 onChange = DeviceRepository::setAutoConnect)
-            ToggleRow(strings(R.string.host_aacp_mode), strings(R.string.host_aacp_mode_description), state.hostAacpEnabled,
-                onChange = DeviceRepository::setHostAacpEnabled)
             RowItem(strings(R.string.system_bluetooth), action = onSystemBluetooth)
             RowItem(if (state.running) strings(R.string.reconnect) else strings(R.string.connect_earbuds)) { if (state.running) PodsService.reconnect() else onConnect() }
         }

@@ -1,9 +1,7 @@
 package com.hyper.podsrx.hook;
 
-import android.app.PendingIntent;
 import android.bluetooth.BluetoothDevice;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -232,32 +230,22 @@ final class NativeControlHost {
     private boolean send(String command, int value) {
         HubHost hub = HubHost.current();
         String registeredAddress = preferences.getString("address", "");
-        if ("anc".equals(command) && hub != null && hub.isHostOwned()) {
-            if (!livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false) ||
-                preferences.getLong("panel_readback_until", 0) != 0) return false;
+        if (hub == null || !hub.isHostOwned() || !livePresentation(registeredAddress)
+                || !preferences.getBoolean("native_connected", false)) {
+            return false;
+        }
+        if ("anc".equals(command)) {
+            if (preferences.getLong("panel_readback_until", 0) != 0) return false;
             boolean accepted = hub.submitPanelControl(registeredAddress, 0x0d, value);
             if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel anc request to host: " + value);
             return accepted;
         }
-        if ("spatial".equals(command) && hub != null && hub.isHostOwned()) {
-            if (!livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false)) return false;
+        if ("spatial".equals(command)) {
             boolean accepted = hub.submitPanelSpatialMode(registeredAddress, value);
             if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel spatial request to host: " + value);
             return accepted;
         }
-        // The app hands this over when it joins the hub; it outlives the app's process.
-        PendingIntent callback = hub == null ? null : hub.controlTarget();
-        if (callback == null || !livePresentation(registeredAddress) || !preferences.getBoolean("native_connected", false) ||
-            preferences.getLong("panel_readback_until", 0) != 0) return false;
-        try {
-            callback.send(context, 0, new Intent().putExtra("address", registeredAddress)
-                .putExtra("created", SystemClock.elapsedRealtime()).putExtra("command", command).putExtra("value", value));
-            DiagnosticLog.i("HyperPods-X", "Forwarded native panel " + command + " request: " + value);
-            return true;
-        } catch (PendingIntent.CanceledException error) {
-            scheduleNotify();
-            return false;
-        }
+        return false;
     }
 
     private void scheduleNotify() {

@@ -4,6 +4,32 @@
 
 ---
 
+## AACP 宿主迁移第十一阶段：退出 App 建连与整体验收（2026-11-30）
+
+| 项目 | 详情 |
+| --- | --- |
+| 分支 | `dev/aacp-host-migration` |
+| 构建号 | `versionCode=59` (`0.5.1-dev-device-test`, `deviceTest`) |
+| 门禁 | `:core:protocol:test` (143/143)、`:core:wire:testDebugUnitTest` (19/19)、`:app:testDebugUnitTest` (111/111)、`:hook:compileDebugJavaWithJavac`、`:app:assembleDeviceTest` 通过 |
+
+### 已实现与清理
+- **协议与宿主精简 (`HubWire v9`)**：[HubWire](../core/wire/src/main/java/com/hyper/podsrx/hook/HubWire.java) 升级至 `VERSION = 9`，移除 `PUSH_CONTROL`、`PUSH_KEYS`、`SET_SPATIAL_FIXED`、`Keys` 载荷及 `Hello.controlTarget`；[NativeControlHost](../hook/src/main/java/com/hyper/podsrx/hook/NativeControlHost.java) 移除 `PendingIntent` 转发分支；[ConversationAudioHost](../hook/src/main/java/com/hyper/podsrx/hook/ConversationAudioHost.java) 与 [SpatialHost](../hook/src/main/java/com/hyper/podsrx/hook/SpatialHost.java) 退场跨进程 Binder 服务端与广播发现，保留进程内直接调用。
+- **默认宿主托管与单所有权**：[HubHost](../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java) 与 [DeviceRepository](../app/src/main/java/com/hyper/podsrx/device/DeviceRepository.kt) 默认开启 `"host_managed"`（`true`），移除 App 连接设置页中的「宿主管理 AACP（试验）」开关，保留「停止耳机服务」（`SET_HOST_MODE(false)`）以供按需停用与换绑清理；版本级回滚点固定为提交 `5363c01`。
+- **退出 App 建连与后台组件**：删除 `ControlSession`、`ClassicTransport`、`EarDetectionController`、`ConversationBridge`、`NativeControlReceiver`、`BluetoothRouteGuard` 与 `SecureKeys`；[PodsService](../app/src/main/java/com/hyper/podsrx/device/PodsService.kt) 转为无后台状态的进程内门面对象；[AndroidManifest.xml](../app/src/main/AndroidManifest.xml) 移除 `<service PodsService>`、`BootReceiver`、`NativeControlReceiver` 及 `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CONNECTED_DEVICE` / `RECEIVE_BOOT_COMPLETED` / `BLUETOOTH_SCAN` / `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` / `SPATIAL` 权限；[HyperPodsApp](../app/src/main/java/com/hyper/podsrx/HyperPodsApp.kt) 启动时自动清理废弃的 `connection` 通知渠道。
+
+### 真机整体验收（Xiaomi 17 Pro `OS4.0.6.0.XBLCNXM` / AirPods 5 `A3441`）
+1. **安装包组件与权限核查**：安装 `app-deviceTest.apk` 后 `dumpsys activity services com.hyper.podsrx` 返回空，`dumpsys package com.hyper.podsrx` 确认无已退场的服务、接收器与权限。
+2. **默认宿主模式与 App 界面**：设置页已移除试验开关且状态栏无常驻连接通知，聆听模式、EQ、空间音频/头追与蓝牙重命名读写正常。
+3. **强杀 App 后独立运行**：强行停止 App 后实测 `pidof com.hyper.podsrx` 为空，仅 `com.xiaomi.bluetooth`（UID `1002`）持有 L2CAP `port=4097` 会话；开盖弹窗、超级岛、融合设备中心、入耳检测、对话感知与头部追踪均独立工作。
+4. **无 App 进程时冷重启蓝牙宿主**：保持 App 未启动状态下执行 `am force-stop com.xiaomi.bluetooth`（PID `18682` → `28993`），宿主在无 App 参与下自动完成 L2CAP `port=4097` 重建（`session=1`）、`A3441` 状态回读、入耳同步、连接通知投递与 ROM 原生 AACP 通道抑制。
+5. **整机重启零启动使用**：重启手机并解锁且全程不打开 App，宿主（PID `7891`）于 `11:32:23` 自动完成 L2CAP `port=4097` 建连并正常响应开盖、超级岛与融合设备中心控制。
+6. **停止与恢复托管**：App 内「停止耳机服务」正常释放宿主会话并清理界面状态，恢复连接后重新建连生效。
+
+### 已知限制
+- 本轮真机整体验收仅覆盖 AirPods 5（`A3441`），AirPods Pro 3（`A3065`）待设备就位后补测第 11 阶段回归验证。
+
+---
+
 ## AACP 宿主迁移第十阶段：开盖重连、连接提示与锁屏通知兜底（2026-11-30）
 
 | 项目 | 详情 |
@@ -189,7 +215,7 @@
 
 ### 4. 已确认方案与已知限制
 
-- **会话所有权与回滚边界**（见 [AACP 会话所有权 Note](../.agents/notes/proposed/architecture/2026-11-26-aacp-session-ownership.md)）：确认由 `com.xiaomi.bluetooth` 内 Hub 自建 `PSM 0x1001` 会话；绑定设备处于宿主托管或 App 存活时统一拦截 `AirLocalStorage.isFeatureSupport(..., "ConnectL2cap")`，接管前先释放已有 `AirCoreManager` 套接字；试验阶段宿主开关默认关闭，保留 App `ControlSession` 作为版本及运行回滚基线。
+- **会话所有权与回滚边界**（见 [AACP 会话所有权 Note](../.agents/notes/implemented/architecture/2026-11-26-aacp-session-ownership.md)）：确认由 `com.xiaomi.bluetooth` 内 Hub 自建 `PSM 0x1001` 会话；绑定设备处于宿主托管或 App 存活时统一拦截 `AirLocalStorage.isFeatureSupport(..., "ConnectL2cap")`，接管前先释放已有 `AirCoreManager` 套接字；试验阶段宿主开关默认关闭，保留 App 侧旧会话作为第 11 阶段退场前的回滚基线。
 - **已知限制与待补测项**：
   - AirPods Pro 3（`A3065`）的 ROM 原生建连竞争、逐项能力清单实测在对应耳机就位后补测。
   - Hub 宿主侧直接调用 `createL2capSocket(0x1001)` 的建连与握手验证归入第 3 阶段实施与实测。

@@ -14,7 +14,7 @@
 | 命令队列 | App 和系统面板共用宿主队列。校验目标、能力、连接状态及参数。区分请求已接受、已发出、耳机已确认和失败，覆盖重复提交、连续滑动与互斥写入。 |
 | 回读与一致性 | 按请求和会话代次匹配回报。覆盖普通写后确认、受控重连取全量状态、超时恢复，以及迟到回报。普通断连、换绑和回滚时清除旧意图。 |
 
-当前会话入口集中于 [ControlSession](../../app/src/main/java/com/hyper/podsrx/device/ControlSession.kt)、[ControlCommands](../../core/protocol/src/main/kotlin/com/hyper/podsrx/protocol/ControlCommands.kt) 和 [HubHost](../../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java)。
+当前会话入口集中于 [HostAacpSession](../../hook/src/main/java/com/hyper/podsrx/hook/HostAacpSession.java)、[ControlCommands](../../core/protocol/src/main/kotlin/com/hyper/podsrx/protocol/ControlCommands.kt) 和 [HubHost](../../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java)。
 
 ## 2. 耳机设置写入与回读
 

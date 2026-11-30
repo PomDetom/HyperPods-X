@@ -41,7 +41,8 @@ object FrameworkBridge {
                 ?.putBoolean("auto_connect", s.autoConnect)
                 ?.putBoolean("ear_automation", s.earAutomation)
                 ?.putBoolean("connection_popup", s.connectionPopup)
-                ?.putBoolean("host_aacp_enabled", s.hostAacpEnabled)
+                ?.putBoolean("host_managed", s.hostManaged)
+                ?.putBoolean("host_aacp_enabled", s.hostManaged)
                 ?.putBoolean("app_foreground", DeviceRepository.pagesVisible.value > 0)
                 ?.putLong("app_foreground_at", System.currentTimeMillis())
                 // Known from an advertisement before the first session reports the model.

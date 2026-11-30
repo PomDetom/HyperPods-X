@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import com.hyper.podsrx.device.DeviceRepository
+import com.hyper.podsrx.device.PodsService
 import com.hyper.podsrx.ui.HyperPodsScreen
 
 open class MainActivity:ComponentActivity() {
@@ -29,7 +30,7 @@ open class MainActivity:ComponentActivity() {
     override fun onResume() {
         super.onResume()
         DeviceRepository.refreshLocalName()
-        if(DeviceRepository.permissionsGranted()&&DeviceRepository.state.value.address.isNotBlank()&&!DeviceRepository.state.value.running)DeviceRepository.start()
+        if (DeviceRepository.state.value.address.isNotBlank()) PodsService.attach()
     }
     private fun connect() {
         if(DeviceRepository.permissionsGranted())DeviceRepository.start()

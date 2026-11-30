@@ -5,7 +5,6 @@ import android.app.Application
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
@@ -62,7 +61,7 @@ data class PodsState(
     ,val adaptiveTarget:Int?=null
     ,val controlRefreshUntil:Long=0L
     ,val product:Int=-1
-    ,val hostAacpEnabled:Boolean=false
+    ,val hostManaged:Boolean=true
     ,val hub:HubBundles.State?=null
     ,val hubStatus: UiText = text(R.string.hub_disconnected)
     /** Process to component to "" when its hook installed, or the failure's class name. */
@@ -77,8 +76,6 @@ data class PodsState(
 object DeviceRepository {
     private val strings get() = app.stringResolver()
     lateinit var app: Application
-        private set
-    lateinit var keys: SecureKeys
         private set
     private val mutable = MutableStateFlow(PodsState())
     val state = mutable.asStateFlow()
@@ -97,15 +94,16 @@ object DeviceRepository {
         FrameworkBridge.publish()
         foregroundHandler.removeCallbacks(foregroundHeartbeat)
         if (pagesVisible.value > 0) foregroundHandler.postDelayed(foregroundHeartbeat, 5_000)
-        if(visible){PodsService.spatialRefresh();PodsService.refreshHubDiagnostics()}
+        if(visible){PodsService.refreshHubDiagnostics()}
     }
     fun initialize(application: Application) {
         app = application
-        keys = SecureKeys(app)
         val p = app.getSharedPreferences("app", Context.MODE_PRIVATE)
-        update { it.copy(address = p.getString("address", "")!!, name = p.getString("name", "AirPods")!!,
-            model = p.getString("model", "")!!,
-            popupEnabled = p.getBoolean("popup",true), earAutomation = p.getBoolean("earAutomation",false),connectionPopup=p.getBoolean("connectionPopup",true),autoConnect=p.getBoolean("autoConnect",true),batteryAlerts=p.getBoolean("batteryAlerts",true),hostAacpEnabled=p.getBoolean("host_aacp_enabled",false),product=p.getInt("product",-1)) }
+        val address = p.getString("address", "")!!
+        val hostManaged = p.getBoolean("host_managed", true)
+        update { it.copy(address = address, name = p.getString("name", "AirPods")!!,
+            model = p.getString("model", "")!!, running = address.isNotBlank() && hostManaged,
+            popupEnabled = p.getBoolean("popup",true), earAutomation = p.getBoolean("earAutomation",false),connectionPopup=p.getBoolean("connectionPopup",true),autoConnect=p.getBoolean("autoConnect",true),batteryAlerts=p.getBoolean("batteryAlerts",true),hostManaged=hostManaged,product=p.getInt("product",-1)) }
         // The case advertises its status even with the lid closed, so readings are never restored from disk.
         app.deleteSharedPreferences("battery_history")
     }
@@ -160,12 +158,11 @@ object DeviceRepository {
     }
     @Suppress("MissingPermission")
     fun bind(device: BluetoothDevice) {
-        if (state.value.running) stop()
-        app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putString("address",device.address).putString("name",device.name ?: "AirPods").remove("model").remove("product").apply()
-        update { PodsState(name=device.name ?: "AirPods", address=device.address,framework=it.framework,frameworkApi=it.frameworkApi,popupEnabled=it.popupEnabled,earAutomation=it.earAutomation,connectionPopup=it.connectionPopup,autoConnect=it.autoConnect,batteryAlerts=it.batteryAlerts,hostAacpEnabled=it.hostAacpEnabled) }
+        app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putString("address",device.address).putString("name",device.name ?: "AirPods").putBoolean("host_managed",true).remove("model").remove("product").apply()
+        update { PodsState(name=device.name ?: "AirPods", address=device.address, running=true, framework=it.framework,frameworkApi=it.frameworkApi,popupEnabled=it.popupEnabled,earAutomation=it.earAutomation,connectionPopup=it.connectionPopup,autoConnect=it.autoConnect,batteryAlerts=it.batteryAlerts,hostManaged=true,hub=it.hub,hubStatus=it.hubStatus,hostCapabilities=it.hostCapabilities) }
         refreshLocalName()
         FrameworkBridge.publish()
-        start()
+        PodsService.enableHostManagement()
     }
     fun start() {
         if (!permissionsGranted()) { message(R.string.grant_nearby_permission); return }
@@ -174,10 +171,34 @@ object DeviceRepository {
             if (devices.size == 1) { bind(devices.single()); return }
             message(if (devices.isEmpty()) R.string.pair_airpods_first else R.string.choose_airpods_to_manage); return
         }
-        runCatching { ContextCompat.startForegroundService(app,Intent(app,PodsService::class.java)) }
-            .onFailure { message(R.string.service_start_failed, it.javaClass.simpleName) }
+        app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putBoolean("host_managed",true).apply()
+        update { it.copy(hostManaged = true, running = true) }
+        FrameworkBridge.publish()
+        PodsService.enableHostManagement()
     }
-    fun stop() { app.stopService(Intent(app,PodsService::class.java)) }
+    fun stop() {
+        app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putBoolean("host_managed",false).apply()
+        update {
+            it.copy(
+                hostManaged = false,
+                running = false,
+                connected = false,
+                status = text(R.string.earbud_service_stopped),
+                batteries = emptyMap(),
+                controls = emptyMap(),
+                equalizer = null,
+                pending = emptySet(),
+                adaptiveTarget = null,
+                controlRefreshUntil = 0L,
+                wearing = null,
+                earDetectionStatus = text(R.string.earbud_service_stopped),
+                spatial = SpatialState(),
+                conversation = ConversationState(),
+            )
+        }
+        FrameworkBridge.publish()
+        PodsService.disableHostManagement()
+    }
     fun setPopup(enabled:Boolean) {
         app.getSharedPreferences("app",0).edit().putBoolean("popup",enabled).apply(); update{it.copy(popupEnabled=enabled)}; FrameworkBridge.publish()
     }
@@ -204,12 +225,6 @@ object DeviceRepository {
         app.getSharedPreferences("app",0).edit().putBoolean("earAutomation",enabled).apply(); update{it.copy(earAutomation=enabled)}
         FrameworkBridge.publish()
         PodsService.earAutomationChanged()
-    }
-    fun setHostAacpEnabled(enabled:Boolean) {
-        app.getSharedPreferences("app",0).edit().putBoolean("host_aacp_enabled",enabled).apply()
-        update{it.copy(hostAacpEnabled=enabled)}
-        FrameworkBridge.publish()
-        PodsService.hostAacpModeChanged(enabled)
     }
     /** Merges by the rules shared with the Bluetooth host; see [BatteryLedger.merged]. */
     fun batteries(values:List<Battery>, precise:Boolean, control:Boolean=false) {
@@ -240,6 +255,9 @@ object DeviceRepository {
                 trustedBroadcasts = h.trusted,
                 proximityCandidates = h.candidates,
                 identityMatches = h.matches,
+                running = if (match) h.hostOwned else s.running,
+                hostManaged = if (match) h.hostOwned else s.hostManaged,
+                identityReady = if (match) (h.matches > 0 || h.trusted > 0 || h.control.connected || s.identityReady) else s.identityReady,
             )
             if (h.hostOwned && match) {
                 val c = h.control
@@ -356,10 +374,11 @@ object DeviceRepository {
                         else -> text(R.string.waiting_earbuds)
                     },
                 )
-            } else if (!h.hostOwned && s.hub?.hostOwned == true) {
+            } else if (match) {
                 base.copy(connected = false, controls = emptyMap(), equalizer = null, pending = emptySet(),
                     adaptiveTarget = null, controlRefreshUntil = 0L, wearing = null,
-                    earDetectionStatus = text(R.string.waiting_control_connection),
+                    earDetectionStatus = text(R.string.earbud_service_stopped),
+                    status = text(R.string.earbud_service_stopped),
                     spatial = SpatialState(),
                     conversation = ConversationState())
             } else {

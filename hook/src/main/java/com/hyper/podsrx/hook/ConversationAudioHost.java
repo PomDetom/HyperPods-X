@@ -1,10 +1,7 @@
 package com.hyper.podsrx.hook;
 
 import android.bluetooth.BluetoothAdapter;
-import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
@@ -12,13 +9,10 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.AudioPlaybackConfiguration;
 import android.media.VolumeShaper;
-import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.Parcel;
-import android.os.RemoteException;
 import android.os.SystemClock;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -34,7 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Owns only its own bounded volume envelopes on the bound earbud's media players. */
-final class ConversationAudioHost extends Binder {
+final class ConversationAudioHost {
     private static final String TAG = "HyperPods-Conversation";
     // Separate from framework duck/fade/mute IDs 1..4 and normal player-allocated IDs.
     private static final int SHAPER_ID = 0x48505843;
@@ -46,8 +40,6 @@ final class ConversationAudioHost extends Binder {
     private final SharedPreferences preferences;
     private final Context context;
     private final HandlerThread thread;
-    private BroadcastReceiver receiver;
-    private boolean receiverRegistered;
     private volatile boolean closed;
     private volatile boolean cleanupComplete;
     private final AudioManager audio;
@@ -69,28 +61,8 @@ final class ConversationAudioHost extends Binder {
         ConversationAudioHost host = new ConversationAudioHost(context, preferences);
         ReloadLifecycle.add(host::close);
         ReloadLifecycle.rejectWhile(host::busyForReload);
-        host.receiver = new BroadcastReceiver() {
-                @Override public void onReceive(Context c, Intent intent) {
-                    if (host.closed || !ReloadLifecycle.isActive()
-                            || !ConversationWire.ACTION.equals(intent.getAction())) return;
-                    long age = SystemClock.elapsedRealtime() - intent.getLongExtra("created", 0);
-                    if (age < 0 || age > 1_000) return;
-                    Bundle result = new Bundle();
-                    result.putBinder("bridge", host);
-                    setResultExtras(result);
-                    setResultCode(1);
-                }
-        };
-        try {
-            context.registerReceiver(host.receiver, new IntentFilter(ConversationWire.ACTION), ConversationWire.PERMISSION,
-                    host.handler, Context.RECEIVER_EXPORTED);
-            host.receiverRegistered = true;
-        } catch (RuntimeException error) {
-            host.close();
-            throw error;
-        }
         installed = host;
-        DiagnosticLog.i(TAG, host.unavailable == null ? "Conversation Binder bridge ready" : host.unavailable);
+        DiagnosticLog.i(TAG, host.unavailable == null ? "Conversation audio host ready" : host.unavailable);
     }
 
     private ConversationAudioHost(Context context, SharedPreferences preferences) throws Exception {
@@ -98,7 +70,7 @@ final class ConversationAudioHost extends Binder {
         this.context = context;
         status = HookStrings.get(context, R.string.hook_media_bridge_ready);
         audio = context.getSystemService(AudioManager.class);
-        appUid = context.getPackageManager().getPackageUid(SpatialWire.APP, 0);
+        appUid = context.getPackageManager().getPackageUid(HubWire.APP, 0);
         Api resolved = null;
         String failure = null;
         try {
@@ -116,7 +88,6 @@ final class ConversationAudioHost extends Binder {
         thread = new HandlerThread("HyperPods-Conversation");
         thread.start();
         handler = new Handler(thread.getLooper());
-        attachInterface(null, ConversationWire.DESCRIPTOR);
     }
 
     private boolean active() { return owner != null; }
@@ -169,10 +140,6 @@ final class ConversationAudioHost extends Binder {
             // A timed-out worker may still finish this cleanup. Keep old Binder
             // requests gated; the framework must not retire a failed generation.
             throw error;
-        }
-        try {
-            if (receiverRegistered) { context.unregisterReceiver(receiver); receiverRegistered = false; }
-            receiver = null;
         } finally {
             thread.quitSafely();
             try { thread.join(1_000); }
@@ -470,76 +437,6 @@ final class ConversationAudioHost extends Binder {
 
     private static Throwable reason(Throwable error) {
         return error instanceof InvocationTargetException && error.getCause() != null ? error.getCause() : error;
-    }
-
-    @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
-        if (code == INTERFACE_TRANSACTION) {
-            if (reply != null) reply.writeString(ConversationWire.DESCRIPTOR);
-            return true;
-        }
-        long hostReceivedAt = SystemClock.elapsedRealtime();
-        if (Binder.getCallingUid() != appUid) throw new SecurityException("Unsupported caller");
-        data.enforceInterface(ConversationWire.DESCRIPTOR);
-        Bundle incoming = data.readBundle(getClass().getClassLoader());
-        data.enforceNoDataAvail();
-        if (closed || !ReloadLifecycle.isActive()) {
-            Bundle retired = new Bundle();
-            retired.putBoolean("ok", false);
-            retired.putBoolean("active", false);
-            // Only completed cleanup proves this old endpoint cannot own a lease.
-            // A partial/failed cleanup must never authorize rediscovery as recovery.
-            retired.putBoolean("bridgeRetired", cleanupComplete);
-            retired.putString("status", HookStrings.get(context, R.string.hook_media_bridge_updated));
-            if (reply != null) { reply.writeNoException(); reply.writeBundle(retired); }
-            return true;
-        }
-        Bundle request = incoming == null ? new Bundle() : incoming;
-        AtomicReference<Bundle> response = new AtomicReference<>();
-        AtomicBoolean cancelled = new AtomicBoolean();
-        CountDownLatch completed = new CountDownLatch(1);
-        handler.post(() -> {
-            if (cancelled.get()) { completed.countDown(); return; }
-            try { response.set(execute(code, request)); }
-            catch (Exception | LinkageError error) {
-                DiagnosticLog.w(TAG, "Conversation bridge request failed", reason(error));
-                response.set(result(false, HookStrings.get(context, R.string.hook_media_bridge_request_failed) + reason(error).getClass().getSimpleName()));
-            } finally {
-                Bundle result = response.get();
-                if (result != null) {
-                    result.putLong("hostReceivedAt", hostReceivedAt);
-                    // One-way IPlayer submission has returned; this is not an audible completion.
-                    result.putLong("hostCompletedAt", SystemClock.elapsedRealtime());
-                }
-                completed.countDown();
-            }
-        });
-        boolean done;
-        try { done = completed.await(1_000, TimeUnit.MILLISECONDS); }
-        catch (InterruptedException error) { Thread.currentThread().interrupt(); done = false; }
-        Bundle outgoing;
-        if (!done) {
-            cancelled.set(true);
-            IBinder token = request.getBinder("client");
-            long requestedSession = request.getLong("session", 0);
-            if (code != ConversationWire.QUERY) handler.post(() -> {
-                if (matches(token, requestedSession)) stop(HookStrings.get(context, R.string.hook_bridge_timeout_restore));
-            });
-            Bundle failed = new Bundle();
-            failed.putBoolean("ok", false);
-            failed.putBoolean("active", false);
-            failed.putInt("players", 0);
-            failed.putLong("session", requestedSession);
-            failed.putString("status", HookStrings.get(context, R.string.hook_media_bridge_response_timeout));
-            failed.putLong("hostReceivedAt", hostReceivedAt);
-            failed.putLong("hostCompletedAt", -1); // Handler completion is unknown on timeout.
-            failed.putLong("attackMs", ATTACK_MS);
-            failed.putLong("releaseMs", RELEASE_MS);
-            outgoing = failed;
-        } else {
-            outgoing = response.get();
-        }
-        if (reply != null) { reply.writeNoException(); reply.writeBundle(outgoing); }
-        return true;
     }
 
     private static class Candidate {

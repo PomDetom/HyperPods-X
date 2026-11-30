@@ -113,7 +113,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private boolean spatialRefreshQueued;
     private IBinder callback;
     private IBinder.DeathRecipient death;
-    private PendingIntent popupCredential, controlTarget;
+    private PendingIntent popupCredential;
     private long controlLostAt;
     private boolean closed;
 
@@ -209,9 +209,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         if (address.isEmpty()) address = keys.address();
         earAutomation = preferences.getBoolean("ear_automation", false);
         earDetectionStatus = earAutomation ? HubBundles.EAR_STATUS_WAITING_CONNECTION : HubBundles.EAR_STATUS_DISABLED;
-        if (!address.isEmpty() && address.equalsIgnoreCase(preferences.getString("address", ""))) {
-            confirmedModel = nonNull(preferences.getString("panel_model", ""));
-            hostOwned = preferences.getBoolean("host_aacp_enabled", false);
+        if (!address.isEmpty()) {
+            if (address.equalsIgnoreCase(preferences.getString("address", ""))) {
+                confirmedModel = nonNull(preferences.getString("panel_model", ""));
+            }
+            hostOwned = preferences.getBoolean("host_managed", true);
         }
         scan = new ScanEngine(context, this);
         widget = new WidgetDriver(context);
@@ -283,7 +285,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     @Override public synchronized boolean controlConnected() {
-        return (hostOwned || callback != null) && control.connected;
+        return hostOwned && control.connected;
     }
 
     @Override public String address() { return address; }
@@ -431,8 +433,6 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
     }
 
-    synchronized PendingIntent controlTarget() { return controlTarget; }
-
     /** Other hosts pull the snapshot here; it reads one volatile reference and never blocks. */
     private static void hookProvider(HyperPodsModule module, ClassLoader loader) throws Exception {
         Class<?> provider = Class.forName(LidRelayHost.PROVIDER, false, loader);
@@ -450,7 +450,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     private synchronized boolean shouldSuppressRomAacp(BluetoothDevice device) {
-        return device != null && device.getAddress().equalsIgnoreCase(address) && (hostOwned || state.appAlive);
+        return device != null && device.getAddress().equalsIgnoreCase(address) && hostOwned;
     }
 
     private boolean mayRead(int uid) {
@@ -839,7 +839,6 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         synchronized (this) {
             if (closed || callback != dead) return;
             unlinkCallback();
-            if (!hostOwned) loseControl();
         }
         DiagnosticLog.i(TAG, "App left the hub");
         sight();
@@ -864,6 +863,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private void bind(String next) {
         if (next == null || next.isEmpty() || next.equalsIgnoreCase(address)) return;
         address = next;
+        hostOwned = preferences.getBoolean("host_managed", true);
         confirmedModel = "";
         equalizer = null;
         pendingControls = new int[0];
@@ -1203,34 +1203,6 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         switch (code) {
             case HubWire.HELLO: return hello(HubBundles.Hello.from(request), response);
-            case HubWire.PUSH_CONTROL: {
-                HubBundles.Control next = HubBundles.Control.from(request);
-                synchronized (this) {
-                    if (callback == null) return HubWire.DENIED;
-                    if (hostOwned) return HubWire.OK;
-                    if (control.connected && !next.connected) controlLostAt = SystemClock.elapsedRealtime();
-                    control = next;
-                    if (!next.model.isEmpty()) confirmedModel = next.model;
-                    ledger.apply(next.batteries, true, true, SystemClock.elapsedRealtime());
-                }
-                sight();
-                alert();
-                publish();
-                scan.refresh();
-                return HubWire.OK;
-            }
-            case HubWire.PUSH_KEYS: {
-                HubBundles.Keys pushed = HubBundles.Keys.from(request);
-                synchronized (this) {
-                    if (callback == null) return HubWire.DENIED;
-                    bind(pushed.address);
-                    if (pushed.irk != null) keys.put(address, KeyVault.IRK, pushed.irk);
-                    if (pushed.enc != null) keys.put(address, KeyVault.ENC, pushed.enc);
-                }
-                publish();
-                scan.refresh();
-                return HubWire.OK;
-            }
             case HubWire.GET_STATE:
                 response.putAll(state.toBundle());
                 return HubWire.OK;
@@ -1290,20 +1262,6 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 publish();
                 response.putAll(state.toBundle());
                 return HubWire.OK;
-            }
-            case HubWire.SET_SPATIAL_FIXED: {
-                synchronized (this) {
-                    if (closed || callback == null) return HubWire.DENIED;
-                }
-                boolean enabled = request.getBoolean("enabled", false);
-                Bundle error = new Bundle();
-                boolean ok = applySpatialFixed("", enabled, error);
-                response.putAll(state.toBundle());
-                if (!ok) {
-                    String err = error.getString("status", "");
-                    if (!err.isEmpty()) response.putString("status", err);
-                }
-                return ok ? HubWire.OK : HubWire.FAILED;
             }
             case HubWire.SPATIAL_ACTION: {
                 synchronized (this) {
@@ -1391,9 +1349,13 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         earDetection.configure(owned, earAuto, bound);
         hostConversation.configure(owned, bound);
         hostHeadTracking.configure(owned, bound, modelNow, fwNow, connNow, gen);
-        if (owned) requestSpatialRefresh();
         sight();
-        publish();
+        if (owned) {
+            requestSpatialRefresh();
+            publish();
+        } else {
+            publishImmediate();
+        }
         scan.refresh();
         response.putAll(state.toBundle());
         return HubWire.OK;
@@ -1443,10 +1405,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             callback = link;
             death = recipient;
             popupCredential = hello.popupCredential;
-            controlTarget = hello.controlTarget;
-            // A fresh app has not reported its session yet.
-            if (!hostOwned) loseControl();
-            bind(hello.address);
+            if (!hello.address.isEmpty() && !hello.address.equalsIgnoreCase(address)) bind(hello.address);
             owned = hostOwned;
             earAuto = earAutomation;
             bound = address;

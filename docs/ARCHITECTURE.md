@@ -1,6 +1,6 @@
 # HyperPods-X 当前架构
 
-HyperPods-X 通过 LSPosed 接入 HyperOS 的蓝牙扩展和系统界面。Android 蓝牙栈负责配对和传输，HyperPods-X App 持有模块的 AACP 控制会话，小米蓝牙扩展中的 Hub 负责广播状态与系统展示。目标运行方式见 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md)。
+HyperPods-X 通过 LSPosed 接入 HyperOS 的蓝牙扩展和系统界面。Android 蓝牙栈负责配对与传输，`com.xiaomi.bluetooth` 进程内的模块 Hub 独占已绑定 AirPods 的 AACP 控制会话与常驻运行逻辑；HyperPods-X App 仅保留界面配置、显式预览、校准向导与试听入口，不持有 AACP 套接字，也不运行后台前台服务。迁移路线与各阶段验收见 [AACP 宿主迁移路线](roadmap/aacp-host-migration.md)。
 
 ## 运行拓扑
 
@@ -8,43 +8,49 @@ HyperPods-X 通过 LSPosed 接入 HyperOS 的蓝牙扩展和系统界面。Andro
 flowchart TB
     AIR["AirPods 与充电盒"]
     BT["Android 系统蓝牙栈<br/>com.android.bluetooth"]
-    APP["HyperPods-X App<br/>界面、PodsService、AACP 会话"]
-    subgraph MI["小米蓝牙扩展主进程 · com.xiaomi.bluetooth"]
+    APP["HyperPods-X App<br/>界面、校准向导、显式预览、HubClient"]
+    subgraph MI["小米蓝牙扩展主进程 · com.xiaomi.bluetooth (UID 1002)"]
         ROM["小米原生 AirCoreManager"]
-        HUB["模块 Hub · 扫描、电量、开盖、系统桥接"]
-        FX["模块音频桥 · 音轨降音、Spatializer / 头追"]
-        HUB -.->|已绑定且 App 已注册时拦截 ConnectL2cap| ROM
+        HUB["模块 HubHost · 状态中枢与策略调度"]
+        SESSION["HostAacpSession · L2CAP PSM 0x1001 独占会话"]
+        RUNTIME["宿主常驻引擎 · 入耳联动、对话降音、空间音频与头追、开盖/连接提示"]
+        GUARD["AirCoreGuard · 抑制并释放 ROM 原生 AACP 通道"]
+        HUB <-->|状态汇总与命令队列| SESSION
+        SESSION <-->|佩戴/对话/姿态流| RUNTIME
+        HUB -.->|绑定且宿主托管时拦截 ConnectL2cap| ROM
+        GUARD -.->|接管前断开既有通道| ROM
     end
     FUSION["设备互联 · 融合设备中心"]
-    SYSTEM["原生弹窗、SystemUI、系统设置、电量小组件"]
+    SYSTEM["原生弹窗、超级岛、系统设置、电量小组件与锁屏通知"]
 
     AIR <-->|蓝牙音频、BLE、AACP| BT
-    BT <-->|经典 L2CAP PSM 0x1001| APP
+    BT <-->|经典 L2CAP PSM 0x1001| SESSION
     BT <-->|BLE 扫描与广播| HUB
-    BT <-->|支持型号的原生 AACP| ROM
-    APP <-->|Binder 状态与密钥、面板命令回传| HUB
-    APP -->|降音请求与头部姿态| FX
+    APP <-->|HubWire v9 Binder 状态订阅与设置请求| HUB
     HUB <-->|状态查询与控制请求| FUSION
-    HUB -->|电量、展示调度与系统广播| SYSTEM
+    HUB -->|电量、展示调度与系统通知| SYSTEM
 ```
 
 | 组件 | 当前职责 |
 | --- | --- |
 | Android 蓝牙栈 | 实现配对、A2DP 媒体与 HFP 通话链路，提供 BLE 扫描和经典 L2CAP 传输。 |
-| `PodsService` | 运行 `ControlSession`、入耳联动、对话事件处理和姿态计算。设置页恢复时可启动此服务。界面退到后台后，服务和会话仍可运行。 |
-| `HubHost` | 在小米蓝牙进程扫描、核验和解密绑定耳机的广播，合并电量与充电状态，调度开盖展示和电量提醒。通过 Binder 接收 App 的控制快照与密钥，并提供只读状态给系统界面。 |
-| `AirCoreManager` | HyperOS 自带的 AirPods 控制路径。项目在支持型号上观察到 ROM 在 HFP 连接后发起 AACP。Hub 在绑定地址匹配且 App 已注册 Binder 时拦截后续 `ConnectL2cap` 能力查询。 |
-| 系统界面与音频桥 | 设备互联读取 Hub 状态，通过小米蓝牙的 Provider 提交面板请求，命令经 `PendingIntent` 交给 App。小米蓝牙 `:ui` 和 SystemUI 渲染原生弹窗与超级岛。安全中心和系统设置接入电量、摘要或设置页入口。音质音效页同步绑定耳机的空间音频偏好。 |
+| `HubHost` | 运行于小米蓝牙主进程，维护绑定设备、密钥保存（`KeyVault`）、BLE 广播融合、开盖/连接提示裁决与共享状态快照，通过 `HubWire v9` Binder 与 App 交互，并向系统消费者提供状态查询。 |
+| `HostAacpSession` | 在宿主内独占建立并维护 BR/EDR L2CAP `PSM 0x1001` 会话，统一承担 AACP 握手、能力声明 `0x4D`、通知订阅 `0x0F`、身份材料 `0x30/0x31` 请求、串行命令队列与世代匹配回读。 |
+| `AirCoreGuard` | 在目标型号支持原生 AACP 时，于绑定设备且处于宿主托管（`host_managed=true`）期间拦截 `ConnectL2cap` 能力检查；宿主接管或冷启动前先释放 `AirCoreManager` 既有通道与 `WearDetectionManager`。 |
+| 宿主常驻引擎 | `HostEarDetection`、`HostConversation` + `ConversationAudioHost`、`HostHeadTracking` + `SpatialHost` 与 `HostPopupPresenter` 在小米蓝牙进程内直接消费耳机事件并执行媒体续播、`VolumeShaper` 降音、50 Hz 虚拟 HID 头追与锁屏通知兜底。 |
+| `PodsService` & `HubClient` | App 侧进程内门面与 Binder 客户端（无 Android `Service` 与 `FOREGROUND_SERVICE`），向 `HubHost` 提交耳机设置、EQ、空间校准、本机蓝牙别名写入与显式预览请求。 |
+| 系统界面集成 | 设备互联（`com.milink.service`）经 `NativeControlHost` 读取状态并直接提交降噪与三档空间音频；小米蓝牙 `:ui` 与 SystemUI 渲染原生弹窗与超级岛；系统设置与安全中心接入设备入口与电量小组件。 |
 
 ## 会话与故障边界
 
-- 用户点融合设备中心降噪后，App 把命令写给耳机，读取确认结果，再同步至 Hub 和面板。入耳事件由 App 接收并通过系统媒体键处理。App 进程退出时，Hub 清除实时控制快照，广播电量与开盖计算仍由 Hub 处理。
-- `ConnectL2cap` 拦截依据 Binder 注册状态。App 的套接字在重连期间可以短暂离线，拦截仍有效。App 注册前或宿主重启后的注册窗口由 ROM 原逻辑处理，已建立的 ROM 套接字需要另外验证交接。这一竞争曾在真机上导致设置回报流转向最后建立的通道。 [Hub 迁移真机记录](https://github.com/YeFeng233/HyperPods-X/pull/2)
-- 对话感知目前由 App 判定事件，由 `ConversationAudioHost` 对目标媒体音轨施加有时限的 `VolumeShaper`。在既有目标 ROM 的多应用音频设置下，音频焦点试验未产生降音效果。头追由 App 接收和计算姿态，经 `SpatialHost` 提交系统渲染。 [空间音频记录](SPATIAL-AUDIO-TEST.md)
+- **单会话所有权**：BR/EDR L2CAP `PSM 0x1001` 由 `com.xiaomi.bluetooth` 内 `HostAacpSession` 独占，开机解锁或宿主冷重启后无需启动 App 即可完成建连与常驻驱动。App 进程强杀或退出仅断开 `HubClient` Binder 订阅，不影响耳机控制、入耳检测、对话感知、头部追踪、融合设备中心与展示路径。
+- **命令与状态一致性**：App 设置页与融合设备中心共享宿主串行命令队列与会话世代号（`sessionGeneration`），区分请求受理、在途确认（`pending`）与耳机实机回读，断连或换绑时自动清理过期在途状态。
+- **暂停与停止托管**：用户在 App 中触发「停止耳机服务」通过 `SET_HOST_MODE(false)` 立即清理挂起状态、重置佩戴归属与对话/头追状态并释放宿主 L2CAP 会话；重新启用或换绑时重新接管。
+- **版本回滚基线**：第 11 阶段已移除 App 侧 `ControlSession` 与后台前台服务；若需回退到“App 持有 AACP 会话”的旧拓扑，可通过版本回滚切至基线提交 `5363c01`（第十阶段）。
 
 ## 源码职责
 
-- `app/` 维护两套界面、设置入口、当前会话、校准与试听。
-- `core/protocol/` 维护无 Android 依赖的纯 Kotlin 协议、状态策略和单测。
-- `core/wire/` 维护 Binder 事务、常量与载荷定义。
-- `hook/` 维护 Java 注入、宿主生命周期、平台接口和 IPC 接线。
+- `app/` 维护 miuix / iOS 双风格界面、设置入口、校准向导、显式预览与 `HubClient`。
+- `core/protocol/` 维护无 Android 依赖的纯 Kotlin AACP 编解码、入耳策略、连接提示策略、姿态解算与单元测试。
+- `core/wire/` 维护 `HubWire v9`、`HubBundles`、状态快照常量与 Parcelable/Bundle 单元测试。
+- `hook/` 维护 LSPosed 注入、宿主 AACP 会话、ROM 通道守护、音频/空间/弹窗运行时及系统界面桥接。

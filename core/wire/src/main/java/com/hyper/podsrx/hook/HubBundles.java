@@ -91,22 +91,19 @@ public final class HubBundles {
 
     // app -> hub
 
-    /** HELLO: the app's callback binder doubles as its liveness; the intents outlive its process. */
+    /** HELLO: the app's callback binder doubles as its liveness; the popup credential outlives its process. */
     public static final class Hello {
         public final int version;
         public final IBinder callback;
         public final String address;
         /** Proves the popup request came from the app; FLAG_IMMUTABLE. */
         public final PendingIntent popupCredential;
-        /** Where native panel commands go. */
-        public final PendingIntent controlTarget;
 
-        public Hello(int version, IBinder callback, String address, PendingIntent popupCredential, PendingIntent controlTarget) {
+        public Hello(int version, IBinder callback, String address, PendingIntent popupCredential) {
             this.version = version;
             this.callback = callback;
             this.address = address == null ? "" : address;
             this.popupCredential = popupCredential;
-            this.controlTarget = controlTarget;
         }
 
         public Bundle toBundle() {
@@ -115,14 +112,12 @@ public final class HubBundles {
             out.putBinder("callback", callback);
             out.putString("address", address);
             out.putParcelable("popupCredential", popupCredential);
-            out.putParcelable("controlTarget", controlTarget);
             return out;
         }
 
         public static Hello from(Bundle in) {
             return new Hello(in.getInt("version", 0), in.getBinder("callback"), in.getString("address"),
-                in.getParcelable("popupCredential", PendingIntent.class),
-                in.getParcelable("controlTarget", PendingIntent.class));
+                in.getParcelable("popupCredential", PendingIntent.class));
         }
     }
 
@@ -220,33 +215,6 @@ public final class HubBundles {
                 in.getBoolean("ancPending"), in.getLong("refreshUntil"), in.getBoolean("audioRoute"),
                 in.getBoolean("spatialEnabled"), in.getBoolean("spatialAvailable"),
                 in.getBoolean("spatialPending"), in.getInt("wearCount", -1));
-        }
-    }
-
-    /** PUSH_KEYS: the proximity keys for [address]; never logged, never put in preferences. */
-    public static final class Keys {
-        public final String address;
-        /** Identity resolving key, type 1. */
-        public final byte[] irk;
-        /** Proximity encryption key, type 4. */
-        public final byte[] enc;
-
-        public Keys(String address, byte[] irk, byte[] enc) {
-            this.address = address == null ? "" : address;
-            this.irk = irk;
-            this.enc = enc;
-        }
-
-        public Bundle toBundle() {
-            Bundle out = new Bundle();
-            out.putString("address", address);
-            out.putByteArray("irk", irk);
-            out.putByteArray("enc", enc);
-            return out;
-        }
-
-        public static Keys from(Bundle in) {
-            return new Keys(in.getString("address"), in.getByteArray("irk"), in.getByteArray("enc"));
         }
     }
 
@@ -390,13 +358,6 @@ public final class HubBundles {
 
     /** SET_EAR_AUTOMATION, syncing the automatic ear detection preference to the host. */
     public static Bundle earAutomationRequest(boolean enabled) {
-        Bundle out = new Bundle();
-        out.putBoolean("enabled", enabled);
-        return out;
-    }
-
-    /** SET_SPATIAL_FIXED, requesting host-owned fixed spatial audio toggle (off vs fixed). */
-    public static Bundle spatialFixedRequest(boolean enabled) {
         Bundle out = new Bundle();
         out.putBoolean("enabled", enabled);
         return out;
@@ -899,8 +860,7 @@ public final class HubBundles {
     }
 
     public static final int LID_EVENT_OPENED = 1, LID_EVENT_CONFIRMED = 2, LID_EVENT_CLOSED = 3;
-    public static final int LID_POPUP_SILENT = 0, LID_POPUP_NATIVE = 1,
-        LID_POPUP_DESKTOP_CARD = 2, LID_POPUP_NOTIFICATION = 3;
+    public static final int LID_POPUP_SILENT = 0, LID_POPUP_NATIVE = 1, LID_POPUP_NOTIFICATION = 3;
 
     /** ON_LID. Only an explicit desktop result allows the app to add a card. */
     public static Bundle lid(int event, int popup) {

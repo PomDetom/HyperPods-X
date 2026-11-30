@@ -162,9 +162,6 @@ internal fun MiuixSettingsScreen(
                 entryProvider = { page ->
                     NavEntry(key = page, contentKey = page) {
                         val entryState = currentDisplayState.value
-                        LaunchedEffect(page) {
-                            if (page == SettingsPage.SPATIAL.route) PodsService.spatialRefresh()
-                        }
                         DisposableEffect(page) {
                             onDispose { if (page == SettingsPage.SPATIAL.route) PodsService.spatialCancelCalibration() }
                         }
