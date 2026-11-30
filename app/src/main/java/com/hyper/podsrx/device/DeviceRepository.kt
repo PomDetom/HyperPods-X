@@ -52,7 +52,6 @@ data class PodsState(
     ,val connectionPopup: Boolean = true
     ,val autoConnect: Boolean = true
     ,val lidOpen:Boolean?=null
-    ,val nativePopup:Boolean=true
     ,val nativePopupStatus:UiText=text(R.string.waiting_native_popup)
     ,val batteryAlerts:Boolean=true
     ,val spatial:SpatialState=SpatialState()
@@ -106,7 +105,7 @@ object DeviceRepository {
         val p = app.getSharedPreferences("app", Context.MODE_PRIVATE)
         update { it.copy(address = p.getString("address", "")!!, name = p.getString("name", "AirPods")!!,
             model = p.getString("model", "")!!,
-            popupEnabled = p.getBoolean("popup",true), earAutomation = p.getBoolean("earAutomation",false),connectionPopup=p.getBoolean("connectionPopup",true),autoConnect=p.getBoolean("autoConnect",true),nativePopup=p.getBoolean("nativePopup",true),batteryAlerts=p.getBoolean("batteryAlerts",true),hostAacpEnabled=p.getBoolean("host_aacp_enabled",false),product=p.getInt("product",-1)) }
+            popupEnabled = p.getBoolean("popup",true), earAutomation = p.getBoolean("earAutomation",false),connectionPopup=p.getBoolean("connectionPopup",true),autoConnect=p.getBoolean("autoConnect",true),batteryAlerts=p.getBoolean("batteryAlerts",true),hostAacpEnabled=p.getBoolean("host_aacp_enabled",false),product=p.getInt("product",-1)) }
         // The case advertises its status even with the lid closed, so readings are never restored from disk.
         app.deleteSharedPreferences("battery_history")
     }
@@ -163,7 +162,7 @@ object DeviceRepository {
     fun bind(device: BluetoothDevice) {
         if (state.value.running) stop()
         app.getSharedPreferences("app",Context.MODE_PRIVATE).edit().putString("address",device.address).putString("name",device.name ?: "AirPods").remove("model").remove("product").apply()
-        update { PodsState(name=device.name ?: "AirPods", address=device.address,framework=it.framework,frameworkApi=it.frameworkApi,popupEnabled=it.popupEnabled,earAutomation=it.earAutomation,connectionPopup=it.connectionPopup,autoConnect=it.autoConnect,nativePopup=it.nativePopup,batteryAlerts=it.batteryAlerts,hostAacpEnabled=it.hostAacpEnabled) }
+        update { PodsState(name=device.name ?: "AirPods", address=device.address,framework=it.framework,frameworkApi=it.frameworkApi,popupEnabled=it.popupEnabled,earAutomation=it.earAutomation,connectionPopup=it.connectionPopup,autoConnect=it.autoConnect,batteryAlerts=it.batteryAlerts,hostAacpEnabled=it.hostAacpEnabled) }
         refreshLocalName()
         FrameworkBridge.publish()
         start()
@@ -187,9 +186,6 @@ object DeviceRepository {
     }
     fun setAutoConnect(enabled:Boolean) {
         app.getSharedPreferences("app",0).edit().putBoolean("autoConnect",enabled).apply();update{it.copy(autoConnect=enabled)};FrameworkBridge.publish()
-    }
-    fun setNativePopup(enabled:Boolean) {
-        app.getSharedPreferences("app",0).edit().putBoolean("nativePopup",enabled).apply();update{it.copy(nativePopup=enabled)};FrameworkBridge.publish()
     }
     fun setBatteryAlerts(enabled:Boolean) {
         app.getSharedPreferences("app",0).edit().putBoolean("batteryAlerts",enabled).apply();update{it.copy(batteryAlerts=enabled)};FrameworkBridge.publish()
@@ -413,7 +409,7 @@ object DeviceRepository {
                 .put("identityReady",s.identityReady).put("broadcasts",s.broadcasts).put("trustedBroadcasts",s.trustedBroadcasts)
                 .put("proximityCandidates",s.proximityCandidates).put("identityMatches",s.identityMatches).put("cardStatus",s.cardStatus.joinToString(","))
                 .put("lidOpen",s.lidOpen)
-                .put("nativePopup",s.nativePopup).put("nativePopupStatus",s.nativePopupStatus.resolve(strings)).put("batteryAlerts",s.batteryAlerts).put("autoConnect",s.autoConnect)
+                .put("nativePopupStatus",s.nativePopupStatus.resolve(strings)).put("batteryAlerts",s.batteryAlerts).put("autoConnect",s.autoConnect)
                 .put("earAutomation",s.earAutomation).put("earDetectionStatus",s.earDetectionStatus.resolve(strings))
                 .put("wearingPrimary",s.wearing?.primary?.name).put("wearingSecondary",s.wearing?.secondary?.name)
                 .put("spatial",s.spatial.diagnostic(strings))

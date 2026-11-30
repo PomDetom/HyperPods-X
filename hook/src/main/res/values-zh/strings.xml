@@ -64,4 +64,5 @@
     <string name="hook_left">左</string>
     <string name="hook_right">右</string>
     <string name="hook_case">盒</string>
+    <string name="hook_lid_channel_name">"开盖与连接提示"</string>
 </resources>

@@ -39,7 +39,6 @@ internal fun LazyListScope.IosSettingsPageContent(
     page: String,
     state: PodsState,
     onConnect: () -> Unit,
-    onOverlay: () -> Unit,
     onSystemBluetooth: () -> Unit,
     navigate: (String) -> Unit,
     strings: Strings,
@@ -53,7 +52,7 @@ internal fun LazyListScope.IosSettingsPageContent(
         page == "spatial" -> SpatialSettings(state, strings = strings)
         page == "equalizer" -> item(page) { EqualizerSettings(state) }
         page == "battery" -> item(page) { BatterySettings(state) }
-        page == "module" -> ModuleSettings(state, onOverlay, onSystemBluetooth, navigate, strings = strings)
+        page == "module" -> ModuleSettings(state, onSystemBluetooth, navigate, strings = strings)
         page == "connection" -> ConnectionSettings(state, onConnect, onSystemBluetooth, strings = strings)
         page == "diagnostics" -> DiagnosticsSettings(state, strings = strings)
         page == "licenses" -> LicenseSettings(strings = strings)
@@ -344,7 +343,7 @@ private fun BatterySettings(state: PodsState) {
     }
 }
 
-private fun LazyListScope.ModuleSettings(state: PodsState, onOverlay: () -> Unit, onSystemBluetooth: () -> Unit, navigate: (String) -> Unit, strings: Strings) {
+private fun LazyListScope.ModuleSettings(state: PodsState, onSystemBluetooth: () -> Unit, navigate: (String) -> Unit, strings: Strings) {
     SettingsCatalog.moduleSections.forEach { section ->
         item(section.key) {
             when (section.key) {
@@ -383,7 +382,6 @@ private fun LazyListScope.ModuleSettings(state: PodsState, onOverlay: () -> Unit
                                 when (toggle) {
                                     SettingsToggle.EAR_AUTOMATION -> DeviceRepository.setEarAutomation(enabled)
                                     SettingsToggle.OPEN_CASE_POPUP -> DeviceRepository.setPopup(enabled)
-                                    SettingsToggle.NATIVE_POPUP -> DeviceRepository.setNativePopup(enabled)
                                     SettingsToggle.CONNECTION_POPUP -> DeviceRepository.setConnectionPopup(enabled)
                                     SettingsToggle.BATTERY_ALERTS -> DeviceRepository.setBatteryAlerts(enabled)
                                     SettingsToggle.AUTO_CONNECT -> DeviceRepository.setAutoConnect(enabled)
@@ -396,7 +394,7 @@ private fun LazyListScope.ModuleSettings(state: PodsState, onOverlay: () -> Unit
                     section.items.forEach { key ->
                         when (key) {
                             "batteryPreview" -> RowItem(SettingsCatalog.moduleLabel(key)) { PodsService.previewPopup() }
-                            "islandPreview" -> if (state.nativePopup) RowItem(SettingsCatalog.moduleLabel(key)) { PodsService.previewIsland() }
+                            "islandPreview" -> RowItem(SettingsCatalog.moduleLabel(key)) { PodsService.previewIsland() }
                         }
                     }
                 }
@@ -410,7 +408,6 @@ private fun LazyListScope.ModuleSettings(state: PodsState, onOverlay: () -> Unit
                                 }
                                 "restartHosts" -> RowItem(if (hostRestart.running) "正在重启作用域…" else SettingsCatalog.moduleLabel(key), hostRestart.message.resolve(strings),
                                     enabled = !hostRestart.running, action = HostRestartCoordinator::restart)
-                                "overlayPermission" -> RowItem(SettingsCatalog.moduleLabel(key), action = onOverlay)
                                 "bluetoothSettings" -> RowItem(SettingsCatalog.moduleLabel(key), action = onSystemBluetooth)
                             }
                         }
@@ -515,7 +512,7 @@ private fun LazyListScope.DiagnosticsSettings(state: PodsState, strings: Strings
         Section(strings(R.string.current_environment)) {
             InfoRow(strings(R.string.module_framework), state.framework.resolve(strings))
             InfoRow(strings(R.string.control_channel), if (state.connected) strings(R.string.connected) else strings(R.string.not_connected))
-            InfoRow(strings(R.string.native_popup), if (state.nativePopup) state.nativePopupStatus.resolve(strings) else strings(R.string.disabled))
+            InfoRow(strings(R.string.native_popup), state.nativePopupStatus.resolve(strings))
             InfoRow(strings(R.string.state_hub), state.hubSummary(strings))
             state.hostCapabilities.forEach { (process, results) -> InfoRow(process, capabilitySummary(results, strings = strings)) }
             InfoRow(strings(R.string.bound_identity), if (state.identityReady) strings(R.string.confirmed) else strings(R.string.waiting_keys))

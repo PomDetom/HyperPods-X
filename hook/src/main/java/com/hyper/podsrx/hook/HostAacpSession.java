@@ -53,7 +53,8 @@ final class HostAacpSession {
     private static final String TAG = "HyperPods-X";
 
     interface Listener {
-        void onConnected(long generation, boolean audioRoute, boolean wasReadback);
+        void onConnected(long generation, boolean audioRoute, boolean a2dpConnected, boolean wasReadback);
+        void onAudioReadyChanged(long generation, boolean a2dpConnected);
         void onSnapshot(long generation, boolean connected, String model, String name, String firmware,
             Map<Integer, int[]> controls, int[] equalizer, int[] pending, Map<Integer, Integer> pendingValues,
             int adaptiveTarget, long refreshUntil, int wearPrimary, int wearSecondary, int wearCount, boolean audioRoute);
@@ -542,19 +543,28 @@ final class HostAacpSession {
         if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
             int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
             BluetoothSocket toClose = null;
+            boolean notifyAudioLost = false;
+            long genSnapshot = 0L;
             synchronized (lock) {
                 if (state == BluetoothAdapter.STATE_ON) {
                     refreshColdLinkLocked();
                     reconnectRequested = true;
                     lock.notifyAll();
                 } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                    boolean prevA2dp = a2dpUp;
                     aclUp = false;
                     a2dpUp = false;
                     hfpUp = false;
                     toClose = activeSocket;
                     activeSocket = null;
+                    notifyAudioLost = enabled && !closed && prevA2dp;
+                    genSnapshot = generation;
                     lock.notifyAll();
                 }
+            }
+            if (notifyAudioLost) {
+                final long finalGen = genSnapshot;
+                main.post(() -> listener.onAudioReadyChanged(finalGen, false));
             }
             closeQuietly(toClose);
             return;
@@ -590,18 +600,27 @@ final class HostAacpSession {
                 reconnectRequested = true;
                 lock.notifyAll();
             } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
+                boolean prevA2dp = a2dpUp;
                 aclUp = false;
                 a2dpUp = false;
                 hfpUp = false;
                 BluetoothSocket toClose = activeSocket;
                 activeSocket = null;
                 lock.notifyAll();
+                if (enabled && prevA2dp) {
+                    main.post(() -> listener.onAudioReadyChanged(gen, false));
+                }
                 closeQuietly(toClose);
             } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
                 int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
-                a2dpUp = state == BluetoothProfile.STATE_CONNECTED;
+                boolean prevA2dp = a2dpUp;
+                boolean nextA2dp = state == BluetoothProfile.STATE_CONNECTED;
+                a2dpUp = nextA2dp;
                 if (a2dpUp) { aclUp = true; reconnectRequested = true; }
                 lock.notifyAll();
+                if (enabled && (prevA2dp != nextA2dp || state == BluetoothProfile.STATE_DISCONNECTED)) {
+                    main.post(() -> listener.onAudioReadyChanged(gen, nextA2dp));
+                }
             } else if (BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
                 int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
                 hfpUp = state == BluetoothProfile.STATE_CONNECTED;
@@ -784,9 +803,12 @@ final class HostAacpSession {
             socket.connect();
             connectTimeout.cancel(false);
 
+            boolean liveA2dp;
             synchronized (lock) {
                 if (closed || !enabled || gen != generation) return false;
+                liveA2dp = a2dpUp;
             }
+            if (!liveA2dp) liveA2dp = NativeControlHost.isSystemAudioConnected(context, target);
             long socketSession = socketSessionSeq.incrementAndGet();
             boolean wasReadback = commands.opened();
             synchronized (stateLock) {
@@ -800,7 +822,7 @@ final class HostAacpSession {
             }
             DiagnosticLog.i(TAG, "Host AACP L2CAP channel connected (session=" + socketSession
                 + (wasReadback ? ", readback" : "") + ")");
-            listener.onConnected(gen, audioRoute, wasReadback);
+            listener.onConnected(gen, audioRoute, liveA2dp, wasReadback);
 
             OutputStream output = socket.getOutputStream();
             List<byte[]> frames = AacpSessionPolicy.INSTANCE.handshakeFrames();

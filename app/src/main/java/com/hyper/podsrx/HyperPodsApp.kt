@@ -1,6 +1,7 @@
 package com.hyper.podsrx
 
 import android.app.Application
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import com.hyper.podsrx.device.DeviceRepository
@@ -25,7 +26,13 @@ class HyperPodsApp : Application() {
      */
     private fun prepareBatteryAlerts() = runCatching {
         val manager = getSystemService(NotificationManager::class.java)
+        manager.deleteNotificationChannel("lid")
+        manager.deleteNotificationChannel("lid_alerts")
         manager.createNotificationChannel(NotificationChannel(HubWire.ALERT_CHANNEL, "电量提醒", NotificationManager.IMPORTANCE_HIGH))
+        val lidChannel = NotificationChannel(HubWire.LID_CHANNEL, getString(R.string.notification_channel_lid), NotificationManager.IMPORTANCE_HIGH).apply {
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        manager.createNotificationChannel(lidChannel)
         if (manager.notificationDelegate != HubWire.HOST) manager.notificationDelegate = HubWire.HOST
     }
 }

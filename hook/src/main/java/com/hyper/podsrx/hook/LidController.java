@@ -29,7 +29,7 @@ final class LidController {
     private final LidSession lid = new LidSession(0, 300, 15000);
     private final Actions actions;
     private final Object closeToken = new Object();
-    private Boolean open;
+    private volatile Boolean open;
     /** A host that starts with the lid already open did not see it opening either. */
     private long screenOnAt = SystemClock.elapsedRealtime();
     // The popup starts with the first open sample so its process launch overlaps the settle; a lid

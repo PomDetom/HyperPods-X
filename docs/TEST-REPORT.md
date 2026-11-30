@@ -4,6 +4,26 @@
 
 ---
 
+## AACP 宿主迁移第十阶段：开盖重连、连接提示与锁屏通知兜底（2026-11-30）
+
+| 项目 | 详情 |
+| --- | --- |
+| 分支 | `dev/aacp-host-migration` |
+| 构建号 | `versionCode=59` (`deviceTest`, 更新时间 `2026-11-30 10:27:04`) |
+| 门禁 | `:core:protocol:test` (143/143)、`:core:wire:testDebugUnitTest` (20/20)、`:app:testDebugUnitTest` (111/111)、`:hook:compileDebugJavaWithJavac`、`:app:assembleDeviceTest` 通过 |
+
+### 已实现与验证
+- **连接提示策略与宿主接线**：新增 [ConnectionNoticePolicy](../core/protocol/src/main/kotlin/com/hyper/podsrx/protocol/ConnectionNoticePolicy.kt) 封装 10 秒自动提示冷却、回读重连静默、耳机电量与 A2DP 双前提门控；[HostAacpSession](../hook/src/main/java/com/hyper/podsrx/hook/HostAacpSession.java) 实时同步 A2DP 状态与 `onAudioReadyChanged`，[HubHost](../hook/src/main/java/com/hyper/podsrx/hook/HubHost.java) 在宿主模式下直接驱动原生弹窗／超级岛／锁屏通知连接提示，并在 [PodsService](../app/src/main/java/com/hyper/podsrx/device/PodsService.kt) 侧做宿主模式互斥。
+- **锁屏通知兜底**：新增 [HostPopupPresenter](../hook/src/main/java/com/hyper/podsrx/hook/HostPopupPresenter.java) 以 `com.xiaomi.bluetooth` 宿主渠道 `hyperpods_lid_notice`（`IMPORTANCE_HIGH`、`VISIBILITY_PUBLIC`）直接投递开盖与连接通知，利用宿主系统级锁屏白名单避免被 HyperOS `KeyguardCoordinator` 过滤；合盖自动撤回通知，投递前清理旧记录避免 `isUpdate=T` 折叠。
+- **移除兼容电量卡片**：移除 `LidPresentation.COMPATIBILITY_CARD`、悬浮卡片 UI、`SettingsToggle.NATIVE_POPUP`（系统原生弹窗开关）、`overlayPermission`（悬浮显示权限）及 `SYSTEM_ALERT_WINDOW` 权限声明，统一仅使用 HyperOS 原生弹窗／超级岛与宿主通知兜底，并同步更新 [NATIVE-POPUP.md](NATIVE-POPUP.md) 与 [aacp-migration-inventory.md](roadmap/aacp-migration-inventory.md)。
+- **真机验收（Xiaomi 17 Pro `OS4.0.6.0.XBLCNXM` / AirPods 5 `A3441`）**：
+  - **锁屏开盖通知**：无 App 进程锁屏点亮开盖触发 `Posted host notice: AirPods · 充电盒已打开`（`11 ms` 内投递），锁屏可见、合盖自动撤回、点击可进入设置页。
+  - **桌面开盖防重与回读静默**：桌面开盖弹出原生快连弹窗并拉起宿主 AACP 会话，10 秒内戴耳连上音频不重复提示；非桌面切换降噪触发回读重连全程静默，应用内开盖正常显示超级岛。
+  - **纯连接提示**：脱离 10 秒开盖窗口手动重连后，桌面触发 `Host connection notice: native dialog`，应用内触发 `Host connection notice: native island`。
+  - **BLE / 电量 / 超级岛回归**：熄屏后 `Hub live scan off`（`LE scans Started/Stopped: 1751 / 1751`），入盒充电盒超级岛（`Alert Docked`）与满电提醒（`Alert Full`）正常。
+
+---
+
 ## AACP 宿主迁移第九阶段：动态头追、校准、回中与融合设备中心三档空间音频（2026-11-27）
 
 | 项目 | 详情 |

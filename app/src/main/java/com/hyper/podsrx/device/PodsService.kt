@@ -174,7 +174,7 @@ class PodsService: Service() {
             }
             HubBundles.LID_EVENT_CONFIRMED -> {
                 DeviceRepository.log(strings(R.string.lid_open_stable))
-                control.reconnectIfClosed()
+                if (!DeviceRepository.state.value.hostAacpEnabled) control.reconnectIfClosed()
             }
             HubBundles.LID_EVENT_CLOSED -> {
                 DeviceRepository.update{it.copy(lidOpen=false)}
@@ -194,6 +194,7 @@ class PodsService: Service() {
         if(audioReady||headsetReady) control.audioConnected() else control.audioDisconnected()
     }
     private fun showConnectionCard() {
+        if (DeviceRepository.state.value.hostAacpEnabled) return
         if(connectionCardShown||!batteriesReady||!audioReady)return
         connectionCardShown=true
         if(DeviceRepository.state.value.connectionPopup&&DeviceRepository.state.value.lidOpen!=true)popup.show(PopupReason.CONNECTED)
@@ -283,7 +284,10 @@ class PodsService: Service() {
     private fun updateNotificationChannels() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("connection", strings(R.string.notification_channel_connection), NotificationManager.IMPORTANCE_LOW))
-        manager.createNotificationChannel(NotificationChannel("lid", strings(R.string.notification_channel_lid), NotificationManager.IMPORTANCE_DEFAULT))
+        val lidChannel = NotificationChannel(com.hyper.podsrx.hook.HubWire.LID_CHANNEL, strings(R.string.notification_channel_lid), NotificationManager.IMPORTANCE_HIGH).apply {
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        manager.createNotificationChannel(lidChannel)
     }
     override fun onBind(intent:Intent?):IBinder?=null
     private fun notification(text:String):Notification {

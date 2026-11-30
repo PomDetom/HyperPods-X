@@ -26,7 +26,7 @@ import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 internal fun LazyListScope.miuixSettingsPageContent(
-    page: String, state: PodsState, onConnect: () -> Unit, onOverlay: () -> Unit,
+    page: String, state: PodsState, onConnect: () -> Unit,
     onSystemBluetooth: () -> Unit, navigate: (String) -> Unit, strings: Strings,
 ) {
     when {
@@ -38,7 +38,7 @@ internal fun LazyListScope.miuixSettingsPageContent(
         page == "spatial" -> spatialSettings(state, strings)
         page == "equalizer" -> equalizerSettings(state)
         page == "battery" -> batterySettings(state)
-        page == "module" -> moduleSettings(state, onOverlay, onSystemBluetooth, navigate)
+        page == "module" -> moduleSettings(state, onSystemBluetooth, navigate)
         page == "connection" -> connectionSettings(state, onConnect, onSystemBluetooth)
         page == "diagnostics" -> diagnosticsSettings(state, strings)
         page == "about" -> aboutSettings(state, navigate)
@@ -273,16 +273,14 @@ private fun LazyListScope.batterySettings(state: PodsState) {
     }
 }
 
-private fun LazyListScope.moduleSettings(state: PodsState, onOverlay: () -> Unit, onSystemBluetooth: () -> Unit, navigate: (String) -> Unit) {
+private fun LazyListScope.moduleSettings(state: PodsState, onSystemBluetooth: () -> Unit, navigate: (String) -> Unit) {
     SettingsCatalog.moduleSections.forEach { section ->
-        val visible = section.items.filter { it != "islandPreview" || state.nativePopup }
-        miuixGroupedItems(section.key, visible, title = section.title) { key ->
+        miuixGroupedItems(section.key, section.items, title = section.title) { key ->
             val strings = rememberStrings()
             val toggle = SettingsCatalog.popupToggles.firstOrNull { it.key == key }
             if (toggle != null) ToggleRow(toggle.title, "", toggle.checked(state)) { checked ->
                 when (toggle) {
                     SettingsToggle.OPEN_CASE_POPUP -> DeviceRepository.setPopup(checked)
-                    SettingsToggle.NATIVE_POPUP -> DeviceRepository.setNativePopup(checked)
                     SettingsToggle.CONNECTION_POPUP -> DeviceRepository.setConnectionPopup(checked)
                     SettingsToggle.BATTERY_ALERTS -> DeviceRepository.setBatteryAlerts(checked)
                     SettingsToggle.EAR_AUTOMATION -> DeviceRepository.setEarAutomation(checked)
@@ -313,7 +311,6 @@ private fun LazyListScope.moduleSettings(state: PodsState, onOverlay: () -> Unit
                     RowItem(if (restart.running) "正在重启作用域…" else SettingsCatalog.moduleLabel(key),
                         restart.message.resolve(strings), enabled = !restart.running, action = HostRestartCoordinator::restart)
                 }
-                "overlayPermission" -> RowItem(SettingsCatalog.moduleLabel(key), action = onOverlay)
                 "bluetoothSettings" -> RowItem(SettingsCatalog.moduleLabel(key), action = onSystemBluetooth)
                 "exportLogs" -> {
                     val logExport = LocalLogExport.current
@@ -384,7 +381,7 @@ private fun LazyListScope.diagnosticsSettings(state: PodsState, strings: Strings
     val environment = buildList {
         add("模块框架" to state.framework.resolve(strings))
         add("控制通道" to if (state.connected) "已连接" else "未连接")
-        add("原生弹窗" to if (state.nativePopup) state.nativePopupStatus.resolve(strings) else "已关闭")
+        add("原生弹窗" to state.nativePopupStatus.resolve(strings))
         add("状态中心" to state.hubSummary(strings))
         state.hostCapabilities.forEach { (process, results) -> add(process to capabilitySummary(results, strings)) }
         add("绑定身份" to if (state.identityReady) "已确认" else "等待密钥")

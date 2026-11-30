@@ -302,8 +302,7 @@ final class NativeAirPodsDialogAdapter {
     }
 
     private static boolean canAdopt(Activity activity,SharedPreferences config) {
-        return config.getBoolean("native_popup",true)
-                &&activity.getSystemService(PowerManager.class).isInteractive()
+        return activity.getSystemService(PowerManager.class).isInteractive()
                 &&!activity.getSystemService(KeyguardManager.class).isKeyguardLocked()
                 &&PopupDriver.foreground(activity).desktop();
     }

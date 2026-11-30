@@ -25,12 +25,13 @@ import android.os.PowerManager;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import com.hyper.podsrx.protocol.Battery;
+import com.hyper.podsrx.protocol.CaseThrottle;
+import com.hyper.podsrx.protocol.ConnectionNoticePolicy;
 import com.hyper.podsrx.protocol.Event;
 import com.hyper.podsrx.protocol.LidPresentation;
 import com.hyper.podsrx.protocol.BatteryAlert;
 import com.hyper.podsrx.protocol.BatteryAlerts;
 import com.hyper.podsrx.protocol.BatteryLedger;
-import com.hyper.podsrx.protocol.CaseThrottle;
 import com.hyper.podsrx.protocol.Proximity;
 import com.hyper.podsrx.protocol.Reading;
 import java.lang.reflect.Method;
@@ -70,6 +71,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private final LidController lid = new LidController(this);
     private final WidgetDriver widget;
     private final BatteryNotifier notifier;
+    private final HostPopupPresenter popupPresenter;
+    private final ConnectionNoticePolicy connectionNotice = new ConnectionNoticePolicy();
     private final CaseThrottle caseThrottle = new CaseThrottle(CaseThrottle.REFRESH_MS);
     private final HostAacpSession hostSession;
     private final HostEarDetection earDetection;
@@ -169,6 +172,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 }
                 host.earDetection.configure(owned, next, bound);
             }
+            if (key == null || "popup_enabled".equals(key)) {
+                host.publish();
+            }
         };
         preferences.registerOnSharedPreferenceChangeListener(host.configListener);
         host.widget.start();
@@ -210,12 +216,16 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         scan = new ScanEngine(context, this);
         widget = new WidgetDriver(context);
         notifier = new BatteryNotifier(context);
+        popupPresenter = new HostPopupPresenter(context);
         alerts = notifier.restore(address);
         earDetection = new HostEarDetection(context, this::onHostEarStatusChanged);
         hostConversation = new HostConversation(context, this::onHostConversationChanged);
         hostSession = new HostAacpSession(context, new HostAacpSession.Listener() {
-            @Override public void onConnected(long generation, boolean audioRoute, boolean wasReadback) {
-                HubHost.this.onHostConnected(generation, audioRoute, wasReadback);
+            @Override public void onConnected(long generation, boolean audioRoute, boolean a2dpConnected, boolean wasReadback) {
+                HubHost.this.onHostConnected(generation, audioRoute, a2dpConnected, wasReadback);
+            }
+            @Override public void onAudioReadyChanged(long generation, boolean a2dpConnected) {
+                HubHost.this.onHostAudioReadyChanged(generation, a2dpConnected);
             }
             @Override public void onSnapshot(long generation, boolean connected, String model, String name,
                     String firmware, Map<Integer, int[]> controls, int[] eq, int[] pending,
@@ -530,6 +540,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     @Override public void opened() {
         boolean locked = context.getSystemService(KeyguardManager.class).isKeyguardLocked();
         boolean interactive = context.getSystemService(PowerManager.class).isInteractive();
+        if (preferences.getBoolean("popup_enabled", true)) {
+            synchronized (this) { connectionNotice.onLidOpened(SystemClock.elapsedRealtime()); }
+        }
         int popup = showLidPopup(interactive, locked);
         callApp(HubWire.ON_LID, HubBundles.lid(HubBundles.LID_EVENT_OPENED, popup));
         publish();
@@ -548,11 +561,15 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         PopupDriver.Foreground foreground = enabled && interactive && !locked
             ? PopupDriver.foreground(context) : PopupDriver.Foreground.UNKNOWN;
         LidPresentation presentation = LidPresentation.select(enabled, interactive, locked,
-            preferences.getBoolean("native_popup", true), foreground.desktop());
+            foreground.desktop());
         return switch (presentation) {
             case SILENT -> HubBundles.LID_POPUP_SILENT;
-            case NOTIFICATION -> HubBundles.LID_POPUP_NOTIFICATION;
-            case COMPATIBILITY_CARD -> HubBundles.LID_POPUP_DESKTOP_CARD;
+            case NOTIFICATION -> {
+                HubBundles.State current = state;
+                popupPresenter.postNotification(current, headsetName(current),
+                    HostPopupPresenter.REASON_LID_OPEN, popupTarget(current));
+                yield HubBundles.LID_POPUP_SILENT;
+            }
             case NATIVE_DIALOG, NATIVE_ISLAND -> showNativeLidPopup(foreground);
         };
     }
@@ -571,7 +588,12 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         } catch (Throwable error) {
             DiagnosticLog.w(TAG, "Native headset popup unavailable", error);
         }
-        return foreground.desktop() ? HubBundles.LID_POPUP_NOTIFICATION : HubBundles.LID_POPUP_SILENT;
+        if (foreground.desktop()) {
+            HubBundles.State current = state;
+            popupPresenter.postNotification(current, headsetName(current),
+                HostPopupPresenter.REASON_LID_OPEN, popupTarget(current));
+        }
+        return HubBundles.LID_POPUP_SILENT;
     }
 
     private boolean appForeground() {
@@ -588,8 +610,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     @Override public void closed(boolean changed, boolean repeat) {
-        if (changed) PopupDriver.close(context);
+        if (changed) {
+            PopupDriver.close(context);
+        }
         if (changed && !repeat) {
+            popupPresenter.cancelNotification();
             callApp(HubWire.ON_LID, HubBundles.lid(HubBundles.LID_EVENT_CLOSED, HubBundles.LID_POPUP_SILENT));
             publish();
         }
@@ -631,14 +656,19 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
 
     // Popups
 
-    private PopupDriver.Request popupRequest(boolean preview, boolean island) {
-        HubBundles.State s = state;
+    private PendingIntent popupTarget(HubBundles.State s) {
         PendingIntent target;
         synchronized (this) { target = popupCredential; }
         // A host restart forgets the app's credential; the settings page opens the same way.
         if (target == null) target = PendingIntent.getActivity(context, 0, new Intent()
             .setClassName(HubWire.APP, HubWire.APP + ".DeviceSettingsActivity").putExtra("device_address", s.address),
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        return target;
+    }
+
+    private PopupDriver.Request popupRequest(boolean preview, boolean island) {
+        HubBundles.State s = state;
+        PendingIntent target = popupTarget(s);
         Map<Integer, Reading> r = s.readings;
         int charging = (charging(r, 4) ? 1 : 0) | (charging(r, 2) ? 2 : 0) | (charging(r, 8) ? 4 : 0);
         return new PopupDriver.Request(s.address, headsetName(s), s.control.model, s.product,
@@ -708,7 +738,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         synchronized (this) {
             if (closed) return;
             boolean bound = !address.isEmpty();
-            boolean replace = bound && preferences.getBoolean("popup_enabled", true) && preferences.getBoolean("native_popup", true);
+            boolean replace = bound && preferences.getBoolean("popup_enabled", true);
             Boolean open = lid.open();
             int lidState = open == null ? HubBundles.LID_UNKNOWN : open ? HubBundles.LID_OPEN : HubBundles.LID_CLOSED;
             int model = product >= 0 ? product : preferences.getInt("panel_product", -1);
@@ -846,19 +876,21 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         spatialPending = false;
         keys.forgetUnless(next);
         ledger.clear();
+        connectionNotice.reset();
         alerts = notifier.restore(next);
         product = -1;
         sessionGeneration = hostSession.configure(hostOwned, address);
         DiagnosticLog.i(TAG, "Hub bound to a new headset");
     }
 
-    private void onHostConnected(long generation, boolean audioRoute, boolean wasReadback) {
+    private void onHostConnected(long generation, boolean audioRoute, boolean a2dpConnected, boolean wasReadback) {
         String bound;
         String modelNow;
         String fwNow;
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             bound = address;
+            connectionNotice.onSessionOpened(wasReadback, a2dpConnected);
             if (wasReadback && control.refreshUntil > SystemClock.elapsedRealtime()) {
                 control = new HubBundles.Control(true, control.model, control.name, control.firmware,
                     control.batteries, control.controls, containsPending(pendingControls, 0x0d),
@@ -1001,11 +1033,72 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 values, control.controls, control.ancPending, control.refreshUntil, control.audioRoute,
                 control.spatialEnabled, control.spatialAvailable, control.spatialPending, control.wearCount);
             ledger.apply(values, true, true, SystemClock.elapsedRealtime());
+            connectionNotice.onBatteries(values);
         }
         sight();
         alert();
         publish();
+        maybeShowConnectionNotice();
         scan.refresh();
+    }
+
+    private void maybeShowConnectionNotice() {
+        String bound;
+        synchronized (this) {
+            if (closed || !hostOwned) return;
+            bound = address;
+        }
+        boolean sysAudio = !bound.isEmpty() && NativeControlHost.isSystemAudioConnected(context, bound);
+        ConnectionNoticePolicy.Decision decision;
+        synchronized (this) {
+            if (closed || !hostOwned || !bound.equalsIgnoreCase(address)) return;
+            if (sysAudio) connectionNotice.onAudioChanged(true);
+            boolean enabled = preferences.getBoolean("connection_popup", true);
+            decision = connectionNotice.evaluate(enabled, SystemClock.elapsedRealtime());
+        }
+        if (decision == ConnectionNoticePolicy.Decision.SHOW) {
+            main.post(this::showConnectionNotice);
+        } else if (decision == ConnectionNoticePolicy.Decision.DISABLED
+                || decision == ConnectionNoticePolicy.Decision.COOLDOWN) {
+            DiagnosticLog.i(TAG, "Host connection notice skipped: " + decision);
+        }
+    }
+
+    private void showConnectionNotice() {
+        HubBundles.State current;
+        synchronized (this) {
+            if (closed || !hostOwned || address.isEmpty()) return;
+            current = state;
+        }
+        if (current.address.isEmpty()) return;
+        String name = headsetName(current);
+        PendingIntent target = popupTarget(current);
+        KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+        PowerManager power = context.getSystemService(PowerManager.class);
+        boolean locked = keyguard != null && keyguard.isKeyguardLocked();
+        boolean interactive = power == null || power.isInteractive();
+        if (!interactive || locked) {
+            DiagnosticLog.i(TAG, "Host connection notice: notification");
+            popupPresenter.postNotification(current, name, HostPopupPresenter.REASON_CONNECTED, target);
+            return;
+        }
+        PopupDriver.Foreground fg = PopupDriver.foreground(context);
+        if (fg.dialogOnTop()) return;
+        try {
+            PopupDriver.Request request = popupRequest(false, !fg.desktop());
+            boolean shown = fg.desktop()
+                ? PopupDriver.showDialog(context, request)
+                : PopupDriver.showIsland(context, request);
+            if (shown) {
+                DiagnosticLog.i(TAG, "Host connection notice: " + (fg.desktop() ? "native dialog" : "native island"));
+                return;
+            }
+            DiagnosticLog.w(TAG, "Native connection popup rejected");
+        } catch (Throwable error) {
+            DiagnosticLog.w(TAG, "Native connection popup unavailable", error);
+        }
+        DiagnosticLog.i(TAG, "Host connection notice: notification fallback");
+        popupPresenter.postNotification(current, name, HostPopupPresenter.REASON_CONNECTED, target);
     }
 
     private void onHostKeys(long generation, String devAddress, Map<Integer, byte[]> pushedKeys) {
@@ -1034,6 +1127,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             bound = address;
             modelNow = confirmedModel;
             fwNow = control.firmware;
+            connectionNotice.onSessionDisconnected();
             loseControl();
         }
         earDetection.onDisconnected();
@@ -1043,6 +1137,14 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         sight();
         publish();
         scan.refresh();
+    }
+
+    private void onHostAudioReadyChanged(long generation, boolean a2dpConnected) {
+        synchronized (this) {
+            if (closed || !hostOwned || generation != sessionGeneration) return;
+            connectionNotice.onAudioChanged(a2dpConnected);
+        }
+        maybeShowConnectionNotice();
     }
 
     private void onHostBondLost(long generation, String devAddress) {
@@ -1055,6 +1157,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             confirmedModel = "";
             keys.forgetUnless("");
             ledger.clear();
+            connectionNotice.reset();
             loseControl();
             sessionGeneration = hostSession.configure(hostOwned, address);
             owned = hostOwned;
@@ -1268,6 +1371,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             if (mode.enabled && address.isEmpty()) return HubWire.FAILED;
             if (hostOwned != mode.enabled) {
                 hostOwned = mode.enabled;
+                connectionNotice.reset();
                 loseControl();
                 if (!hostOwned) spatial = HubBundles.Spatial.IDLE;
                 sessionGeneration = hostSession.configure(hostOwned, address);

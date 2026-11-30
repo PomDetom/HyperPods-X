@@ -36,7 +36,7 @@ object FrameworkBridge {
                 ?.putString("address", s.address)
                 ?.putString("name", s.displayName)
                 ?.putBoolean("popup_enabled", s.popupEnabled)
-                ?.putBoolean("native_popup", s.nativePopup)
+                ?.putBoolean("native_popup", true)
                 ?.putBoolean("battery_alerts", s.batteryAlerts)
                 ?.putBoolean("auto_connect", s.autoConnect)
                 ?.putBoolean("ear_automation", s.earAutomation)

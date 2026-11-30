@@ -4,20 +4,17 @@ package com.hyper.podsrx.protocol
 enum class LidPresentation {
     SILENT,
     NOTIFICATION,
-    COMPATIBILITY_CARD,
     NATIVE_DIALOG,
     NATIVE_ISLAND;
 
     companion object {
         @JvmStatic
-        fun select(enabled: Boolean, interactive: Boolean, locked: Boolean, native: Boolean, desktop: Boolean) =
+        fun select(enabled: Boolean, interactive: Boolean, locked: Boolean, desktop: Boolean) =
             when {
                 !enabled -> SILENT
                 !interactive || locked -> NOTIFICATION
-                native && desktop -> NATIVE_DIALOG
-                native -> NATIVE_ISLAND
-                desktop -> COMPATIBILITY_CARD
-                else -> SILENT
+                desktop -> NATIVE_DIALOG
+                else -> NATIVE_ISLAND
             }
     }
 }

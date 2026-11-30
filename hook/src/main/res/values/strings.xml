@@ -64,4 +64,5 @@
     <string name="hook_left">Left</string>
     <string name="hook_right">Right</string>
     <string name="hook_case">Case</string>
+    <string name="hook_lid_channel_name">"Case &amp; connection alerts"</string>
 </resources>

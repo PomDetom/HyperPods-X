@@ -43,6 +43,7 @@ public final class HubWire {
      * delegate, so the hub posts them as the app even while it is not running.
      */
     public static final String ALERT_CHANNEL = "battery_alerts";
+    public static final String LID_CHANNEL = "lid_notice";
 
     // app -> hub
     public static final int HELLO = 1, PUSH_CONTROL = 2, PUSH_KEYS = 3, REQUEST_POPUP = 4,
