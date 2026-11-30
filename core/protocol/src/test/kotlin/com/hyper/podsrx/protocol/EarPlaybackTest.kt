@@ -95,9 +95,21 @@ class EarPlaybackTest {
         val policy = EarPlaybackPolicy()
         policy.wearing(2, true, true, 0)
         policy.wearing(1, true, true, 1000)
-        assertEquals(none, policy.playback(true, true, 2600))
+        assertEquals(none, policy.playback(true, true, 4600))
         assertFalse(policy.ownsPause)
-        assertEquals(none, policy.wearing(2, false, true, 3000))
+        assertEquals(none, policy.wearing(2, false, true, 5000))
+    }
+
+    @Test fun fadeOutPauseWithinAcknowledgementWindowStillResumes() {
+        val policy = EarPlaybackPolicy()
+        policy.wearing(2, true, true, 0)
+        assertEquals(pause, policy.wearing(1, true, true, 1000))
+        assertEquals(none, policy.playback(true, true, 2000))
+        assertTrue(policy.ownsPause)
+        assertEquals(none, policy.playback(false, true, 2600))
+        assertTrue(policy.ownsPause)
+        assertEquals(play, policy.wearing(2, false, true, 4000))
+        assertFalse(policy.ownsPause)
     }
 
     @Test fun removingTheSecondBudDoesNotLoseAnAlreadyConfirmedPause() {

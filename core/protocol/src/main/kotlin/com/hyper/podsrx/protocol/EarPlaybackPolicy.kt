@@ -18,7 +18,7 @@ enum class EarPlaybackAction { NONE, PAUSE, PLAY }
 /** No initial autoplay; only resume a pause issued and observed within this session. */
 class EarPlaybackPolicy(
     private val resumeWindowMs: Long = 300_000,
-    private val acknowledgementMs: Long = 1_500
+    private val acknowledgementMs: Long = 3_500
 ) {
     var inEarCount: Int? = null
         private set

@@ -1,6 +1,7 @@
 package com.hyper.podsrx.hook;
 
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -13,6 +14,7 @@ import android.view.KeyEvent;
 import com.hyper.podsrx.protocol.EarPlaybackAction;
 import com.hyper.podsrx.protocol.EarPlaybackPolicy;
 import com.hyper.podsrx.protocol.Event;
+import java.lang.reflect.Method;
 import java.util.List;
 
 /**
@@ -22,6 +24,9 @@ import java.util.List;
 final class HostEarDetection {
     private static final String TAG = "HyperPods-X";
     private static final long PAUSE_POLL_MS = 200L;
+    private static final int PLAYER_STATE_UNKNOWN = -1;
+    private static final Method PLAYER_IS_ACTIVE_METHOD = resolvePlaybackMethod("isActive");
+    private static final Method PLAYER_STATE_METHOD = resolvePlaybackMethod("getPlayerState");
 
     interface Listener {
         void onEarStatusChanged(int status);
@@ -30,6 +35,7 @@ final class HostEarDetection {
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AudioManager audio;
+    private final boolean canInspectPlaybackConfigs;
     private final AudioAttributes attributes = new AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -50,7 +56,7 @@ final class HostEarDetection {
     private final Runnable check = this::checkPlayback;
     private final AudioManager.AudioPlaybackCallback playback = new AudioManager.AudioPlaybackCallback() {
         @Override public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> configs) {
-            checkPlayback();
+            checkPlayback(configs);
         }
     };
     private final AudioDeviceCallback devices = new AudioDeviceCallback() {
@@ -65,6 +71,10 @@ final class HostEarDetection {
     HostEarDetection(Context context, Listener listener) {
         this.listener = listener;
         this.audio = context.getSystemService(AudioManager.class);
+        this.canInspectPlaybackConfigs = audio != null
+            && PLAYER_IS_ACTIVE_METHOD != null
+            && PLAYER_STATE_METHOD != null
+            && context.checkSelfPermission("android.permission.MODIFY_AUDIO_ROUTING") == PackageManager.PERMISSION_GRANTED;
         if (audio != null) {
             try {
                 audio.registerAudioPlaybackCallback(playback, main);
@@ -126,8 +136,12 @@ final class HostEarDetection {
             }
             latest = event;
             boolean eligible = evaluateEligible();
-            boolean playing = audio != null && audio.isMusicActive();
+            boolean playing = isMediaPlaying(null);
+            boolean hadPause = policy.getOwnsPause();
             EarPlaybackAction action = policy.wearing(event.getInEarCount(), playing, eligible, SystemClock.elapsedRealtime());
+            if (hadPause && !policy.getOwnsPause() && action != EarPlaybackAction.PLAY) {
+                DiagnosticLog.i(TAG, "Host ear pause ownership cleared (eligible=" + eligible + ", playing=" + playing + ")");
+            }
             dispatch(action);
             scheduleCheck();
         });
@@ -160,16 +174,57 @@ final class HostEarDetection {
     }
 
     private void checkPlayback() {
+        checkPlayback(null);
+    }
+
+    private void checkPlayback(List<AudioPlaybackConfiguration> configs) {
         if (closed || !ReloadLifecycle.isActive()) return;
         boolean eligible = evaluateEligible();
         if (!hostOwned || !connected || latest == null) return;
-        boolean playing = audio != null && audio.isMusicActive();
+        boolean playing = isMediaPlaying(configs);
         long now = SystemClock.elapsedRealtime();
+        boolean hadPause = policy.getOwnsPause();
         EarPlaybackAction action = policy.getInEarCount() == null
             ? policy.wearing(latest.getInEarCount(), playing, eligible, now)
             : policy.playback(playing, eligible, now);
+        if (hadPause && !policy.getOwnsPause() && action != EarPlaybackAction.PLAY) {
+            DiagnosticLog.i(TAG, "Host ear pause ownership cleared (eligible=" + eligible + ", playing=" + playing + ")");
+        }
         dispatch(action);
         scheduleCheck();
+    }
+
+    private boolean isMediaPlaying(List<AudioPlaybackConfiguration> configs) {
+        if (audio == null) return false;
+        boolean musicActive = audio.isMusicActive();
+        if (!musicActive) return false;
+        if (!canInspectPlaybackConfigs) return true;
+        try {
+            List<AudioPlaybackConfiguration> list = configs != null ? configs : audio.getActivePlaybackConfigurations();
+            if (list == null) return musicActive;
+            for (AudioPlaybackConfiguration config : list) {
+                if (config == null) continue;
+                Object stateObj = PLAYER_STATE_METHOD.invoke(config);
+                if (!(stateObj instanceof Integer) || (Integer) stateObj == PLAYER_STATE_UNKNOWN) {
+                    return musicActive;
+                }
+                AudioAttributes attr = config.getAudioAttributes();
+                if (attr == null || attr.getVolumeControlStream() != AudioManager.STREAM_MUSIC) continue;
+                Object activeObj = PLAYER_IS_ACTIVE_METHOD.invoke(config);
+                if (Boolean.TRUE.equals(activeObj)) return true;
+            }
+            return false;
+        } catch (Exception | LinkageError ignored) {
+            return musicActive;
+        }
+    }
+
+    private static Method resolvePlaybackMethod(String name) {
+        try {
+            return AudioPlaybackConfiguration.class.getMethod(name);
+        } catch (ReflectiveOperationException | LinkageError ignored) {
+            return null;
+        }
     }
 
     private boolean evaluateEligible() {
