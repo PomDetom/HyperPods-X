@@ -188,6 +188,36 @@ final class NativeControlHost {
             result.putInt("extra_command_state", accepted ? 1 : 0);
             return result;
         }
+        if ("send_command".equals(action) && "hyperpods_adaptive".equals(key)) {
+            int value;
+            try { value = Integer.parseInt(request.getString("extra_value", "")); }
+            catch (NumberFormatException error) { value = -1; }
+            boolean accepted = value >= 0 && value <= 100 &&
+                preferences.getInt("panel_anc", 0) == 4 &&
+                preferences.getBoolean("panel_adaptive_available", false) &&
+                !preferences.getBoolean("panel_anc_pending", false) &&
+                send("adaptive", value);
+            result.putInt("extra_command_state", accepted ? 1 : 0);
+            return result;
+        }
+        if ("send_command".equals(action) && "hyperpods_conversation".equals(key)) {
+            int value = parseToggleValue(request.getString("extra_value", ""));
+            boolean accepted = value != 0 &&
+                preferences.getBoolean("panel_conversation_available", false) &&
+                !preferences.getBoolean("panel_conversation_pending", false) &&
+                send("conversation", value);
+            result.putInt("extra_command_state", accepted ? 1 : 0);
+            return result;
+        }
+        if ("send_command".equals(action) && "hyperpods_personalized".equals(key)) {
+            int value = parseToggleValue(request.getString("extra_value", ""));
+            boolean accepted = value != 0 &&
+                preferences.getBoolean("panel_personalized_available", false) &&
+                !preferences.getBoolean("panel_personalized_pending", false) &&
+                send("personalized", value);
+            result.putInt("extra_command_state", accepted ? 1 : 0);
+            return result;
+        }
         // Never persist a client-side guess of an acknowledged headset setting.
         if ("set_state".equals(action)) return result;
         // A command that this bridge cannot handle must never fall through to
@@ -210,6 +240,10 @@ final class NativeControlHost {
             int value = preferences.getInt("panel_anc", 0);
             return value >= 1 && value <= 4 ? String.format(Locale.ROOT, "%02X", value) : "";
         }
+        if ("hyperpods_adaptive".equals(key)) {
+            int value = preferences.getInt("panel_adaptive", -1);
+            return value >= 0 && value <= 100 ? Integer.toString(value) : "";
+        }
         if ("air_wear_state_format".equals(key)) {
             int count = preferences.getInt("panel_wear_count", -1);
             return count == 2 ? "02" : count == 1 ? "01" : count == 0 ? "00" : "";
@@ -218,6 +252,8 @@ final class NativeControlHost {
             case "air_ear_detection" -> "panel_ear_detection";
             case "air_one_bud_anc_mode" -> "panel_one_bud_anc";
             case "air_off_option_listening_mode" -> "panel_off_mode";
+            case "hyperpods_conversation" -> "panel_conversation";
+            case "hyperpods_personalized" -> "panel_personalized";
             default -> null;
         };
         if (preference != null) {
@@ -240,12 +276,36 @@ final class NativeControlHost {
             if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel anc request to host: " + value);
             return accepted;
         }
+        if ("adaptive".equals(command)) {
+            if (preferences.getLong("panel_readback_until", 0) != 0) return false;
+            boolean accepted = hub.submitPanelControl(registeredAddress, 0x2e, value);
+            if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel adaptive request to host: " + value);
+            return accepted;
+        }
+        if ("conversation".equals(command)) {
+            if (preferences.getLong("panel_readback_until", 0) != 0) return false;
+            boolean accepted = hub.submitPanelControl(registeredAddress, 0x28, value);
+            if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel conversation request to host: " + value);
+            return accepted;
+        }
+        if ("personalized".equals(command)) {
+            if (preferences.getLong("panel_readback_until", 0) != 0) return false;
+            boolean accepted = hub.submitPanelControl(registeredAddress, 0x26, value);
+            if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel personalized request to host: " + value);
+            return accepted;
+        }
         if ("spatial".equals(command)) {
             boolean accepted = hub.submitPanelSpatialMode(registeredAddress, value);
             if (accepted) DiagnosticLog.i("HyperPods-X", "Submitted native panel spatial request to host: " + value);
             return accepted;
         }
         return false;
+    }
+
+    private static int parseToggleValue(String value) {
+        if ("01".equals(value) || "1".equals(value)) return 1;
+        if ("02".equals(value) || "2".equals(value)) return 2;
+        return 0;
     }
 
     private void scheduleNotify() {

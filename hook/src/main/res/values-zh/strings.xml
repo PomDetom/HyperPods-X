@@ -65,4 +65,11 @@
     <string name="hook_right">右</string>
     <string name="hook_case">盒</string>
     <string name="hook_lid_channel_name">"开盖与连接提示"</string>
+    <string name="hook_adaptive_more_noise">"较多噪声"</string>
+    <string name="hook_adaptive_default">"默认"</string>
+    <string name="hook_adaptive_less_noise">"较少噪声"</string>
+    <string name="hook_quick_find">"响铃查找"</string>
+    <string name="hook_quick_conversation">"对话感知"</string>
+    <string name="hook_quick_personalized">"个性化音频"</string>
+    <string name="hook_quick_settings">"设置"</string>
 </resources>
