@@ -36,6 +36,7 @@ final class NativeAirPodsDialogAdapter {
     private static final String ADOPTED="hyperpods_adopted";
     private static final String AIRPODS_CONTROLLER="com.android.bluetooth.ble.app.fastconnect.airpods.MiuiAirPodsFastConnectController";
     private static final int DISMISSING=1,WAITING=2,FINISH=3,EXIT_MS=320;
+    private static final int MSG_CLOSE_DIALOG=6;
     private static final int CONNECT_FAIL_SHOW_ISLAND=10007; // AirpodsConstants.MSG_CONNECT_FAIL_SHOW_ISLAND
     private static final Handler main=new Handler(Looper.getMainLooper());
     private static final Map<Activity,Integer> closing=Collections.synchronizedMap(new WeakHashMap<>());
@@ -83,6 +84,12 @@ final class NativeAirPodsDialogAdapter {
         Method connecting=controller.getDeclaredMethod("setConnectLessLayout",View.class,int.class,int.class);
         Method pair=controller.getDeclaredMethod("startPairAndConnectLocal",long.class,boolean.class,boolean.class);
         Method finish=Activity.class.getDeclaredMethod("finish");
+        Method notifyFront=null;
+        Method sendDelay=null;
+        try {
+            notifyFront=controller.getDeclaredMethod("notifyActivityIsFront",long.class,boolean.class);
+            sendDelay=controller.getDeclaredMethod("sendMessageDelay",int.class,int.class,long.class);
+        } catch(NoSuchMethodException error) { report("romTimerGuard",error); }
         Method destroy=null;
         Field baseRunning=null;
         try { destroy=activity.getClass().getDeclaredMethod("onDestroy"); baseRunning=field(activity,"mBaseRunning"); }
@@ -131,7 +138,10 @@ final class NativeAirPodsDialogAdapter {
                     Method modify=controller.getDeclaredMethod("modifyView",View.class,int.class,int.class,String.class);
                     modify.setAccessible(true);
                     modify.invoke(owner,root,3,0,request.getStringExtra("device_name_over_write"));
-                    if(ownerActivity!=null)watchState(ownerActivity,owner,detail,request,preferences);
+                    if(ownerActivity!=null){
+                        watchState(ownerActivity,owner,detail,request,preferences);
+                        autoDismiss(ownerActivity);
+                    }
                 } catch(Exception | LinkageError error) { report("onActivityCreate",error); }
                 return result;
             } finally { creating.remove(); }
@@ -237,6 +247,24 @@ final class NativeAirPodsDialogAdapter {
                     &&slideOut((Activity)owner))return null;
             return chain.proceed();
         });
+        if(notifyFront!=null){
+            module.hook(notifyFront).intercept(chain->{
+                if(!ReloadLifecycle.isActive())return chain.proceed();
+                try {
+                    if(request(chain.getThisObject(),preferences)!=null)return null;
+                } catch(Exception | LinkageError error) { report("notifyActivityIsFront",error); }
+                return chain.proceed();
+            });
+        }
+        if(sendDelay!=null){
+            module.hook(sendDelay).intercept(chain->{
+                if(!ReloadLifecycle.isActive())return chain.proceed();
+                try {
+                    if((int)chain.getArg(0)==MSG_CLOSE_DIALOG&&request(chain.getThisObject(),preferences)!=null)return null;
+                } catch(Exception | LinkageError error) { report("sendMessageDelay",error); }
+                return chain.proceed();
+            });
+        }
         // The ROM exits this process whenever its dialog closes, so every lid open paid a cold start.
         // Its duplicate-dialog flag skips that exit; the bound device's dialog keeps the process warm.
         if(destroy!=null){
@@ -364,6 +392,7 @@ final class NativeAirPodsDialogAdapter {
     }
     static void stopFollowingLid(Activity activity) {
         stopWatchingState(activity);
+        dismissActivities.remove(activity);
         BroadcastReceiver receiver=lidWatchers.remove(activity);
         if(receiver!=null)try{activity.unregisterReceiver(receiver);}catch(IllegalArgumentException ignored){}
     }
@@ -440,7 +469,8 @@ final class NativeAirPodsDialogAdapter {
         } catch(RuntimeException | LinkageError error) { report("autoDismiss",error); }
     }
     private static boolean isModulePopup(Activity activity) {
-        return activity.getClass().getName().equals(PopupDriver.DIALOG)&&isModuleRequest(activity.getIntent());
+        return activity.getClass().getName().equals(PopupDriver.DIALOG)
+                &&(isModuleRequest(activity.getIntent())||activity.getIntent().getBooleanExtra(ADOPTED,false));
     }
     private static boolean isModuleRequest(Intent request) {
         PendingIntent token=request.getParcelableExtra("hyperpods_target",PendingIntent.class);
