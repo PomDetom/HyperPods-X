@@ -40,6 +40,7 @@ final class NativeAirPodsDialogAdapter {
     private static final Handler main=new Handler(Looper.getMainLooper());
     private static final Map<Activity,Integer> closing=Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Activity,BroadcastReceiver> lidWatchers=Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Activity,Runnable> stateWatchers=Collections.synchronizedMap(new WeakHashMap<>());
     private static final Handler dismissHandler=new Handler(Looper.getMainLooper());
     private static final Set<Activity> dismissActivities=Collections.newSetFromMap(new WeakHashMap<>());
     private static boolean cleanupRegistered;
@@ -55,6 +56,7 @@ final class NativeAirPodsDialogAdapter {
             for(Activity activity:new ArrayList<>(dismissActivities))finishModulePopup(activity);
             dismissActivities.clear();
             for(Activity activity:new ArrayList<>(lidWatchers.keySet()))stopFollowingLid(activity);
+            for(Activity activity:new ArrayList<>(stateWatchers.keySet()))stopWatchingState(activity);
             closing.clear();
             installed.clear();
             reported.clear();
@@ -77,6 +79,7 @@ final class NativeAirPodsDialogAdapter {
         Method state=controller.getDeclaredMethod("getAirPodsState",String.class);
         Method parameters=controller.getDeclaredMethod("initParameter");
         Method detail=controller.getDeclaredMethod("setConnectSuccessLayoutDetail",View.class);
+        detail.setAccessible(true);
         Method connecting=controller.getDeclaredMethod("setConnectLessLayout",View.class,int.class,int.class);
         Method pair=controller.getDeclaredMethod("startPairAndConnectLocal",long.class,boolean.class,boolean.class);
         Method finish=Activity.class.getDeclaredMethod("finish");
@@ -90,15 +93,17 @@ final class NativeAirPodsDialogAdapter {
         module.hook(create).intercept(chain->{
             if(!ReloadLifecycle.isActive())return chain.proceed();
             Intent request;
+            Activity ownerActivity = null;
             try {
-                Activity owner=(Activity)field(chain.getThisObject(),"mActivityContext").get(chain.getThisObject());
-                Intent launch=owner.getIntent();
+                ownerActivity=(Activity)field(chain.getThisObject(),"mActivityContext").get(chain.getThisObject());
+                if(preferences instanceof HubReader)((HubReader)preferences).pull();
+                Intent launch=ownerActivity.getIntent();
                 if(isModuleRequest(launch)){
                     request=request(chain.getThisObject(),preferences);
                 }else if(managesLidPopup(launch.getStringExtra("headset_addresses"),preferences,config)){
-                    if(!canAdopt(owner,config)){
+                    if(!canAdopt(ownerActivity,config)){
                         DiagnosticLog.i("HyperPods-X","Skipped ROM AirPods dialog outside its allowed desktop route");
-                        release(owner);
+                        release(ownerActivity);
                         return create.getReturnType()==boolean.class?false:null;
                     }
                     request=adopt(launch,preferences);
@@ -126,6 +131,7 @@ final class NativeAirPodsDialogAdapter {
                     Method modify=controller.getDeclaredMethod("modifyView",View.class,int.class,int.class,String.class);
                     modify.setAccessible(true);
                     modify.invoke(owner,root,3,0,request.getStringExtra("device_name_over_write"));
+                    if(ownerActivity!=null)watchState(ownerActivity,owner,detail,request,preferences);
                 } catch(Exception | LinkageError error) { report("onActivityCreate",error); }
                 return result;
             } finally { creating.remove(); }
@@ -190,20 +196,7 @@ final class NativeAirPodsDialogAdapter {
                 Intent request=request(owner,preferences);
                 if(request!=null){
                     View root=(View)field(owner,"mView").get(owner);
-                    Context host=root.getContext();
-                    String[] keys={"left","right","box"};
-                    String[] ids={"textViewHeadsetLBatteryPercent","textViewHeadsetRBatteryPercent","textViewBoxBatteryPercent"};
-                    for(int i=0;i<keys.length;i++){
-                        TextView label=(TextView)find(root,host,ids[i]);
-                        int amount=i==2?boxLevel(request,preferences):value(request,preferences,keys[i],-1);
-                        boolean history=i==2&&!validLevel(value(request,preferences,"box",-1))&&validLevel(amount);
-                        if(label!=null)label.setText(validLevel(amount)?amount+"%"+(history?HookStrings.get(host, R.string.hook_previous_reading):""):"—");
-                    }
-                    TextView caption=(TextView)find(root,host,"textCharacters");
-                    if(caption!=null)caption.setText(request.getBooleanExtra("hyperpods_preview",false)?HookStrings.get(host, R.string.hook_popup_preview):connected(request,preferences)?HookStrings.get(host, R.string.hook_connected):HookStrings.get(host, R.string.hook_case_opened));
-                    for(String id:new String[]{"imageViewBoxLayout","textViewBoxBattery","textViewBoxBatteryPercent"}){
-                        View box=find(root,host,id);if(box!=null)box.setVisibility(View.VISIBLE);
-                    }
+                    applyDetailViews(root,request,preferences);
                 }
             } catch(Exception | LinkageError error) { report("setConnectSuccessLayoutDetail",error); }
             return result;
@@ -370,8 +363,71 @@ final class NativeAirPodsDialogAdapter {
         } catch(RuntimeException | LinkageError error) { report("followLid",error); }
     }
     static void stopFollowingLid(Activity activity) {
+        stopWatchingState(activity);
         BroadcastReceiver receiver=lidWatchers.remove(activity);
         if(receiver!=null)try{activity.unregisterReceiver(receiver);}catch(IllegalArgumentException ignored){}
+    }
+
+    private static void applyDetailViews(View root,Intent request,SharedPreferences preferences) {
+        if(root==null)return;
+        Context host=root.getContext();
+        String[] keys={"left","right","box"};
+        String[] ids={"textViewHeadsetLBatteryPercent","textViewHeadsetRBatteryPercent","textViewBoxBatteryPercent"};
+        for(int i=0;i<keys.length;i++){
+            TextView label=(TextView)find(root,host,ids[i]);
+            int amount=i==2?boxLevel(request,preferences):value(request,preferences,keys[i],-1);
+            boolean history=i==2&&!validLevel(value(request,preferences,"box",-1))&&validLevel(amount);
+            if(label!=null)label.setText(validLevel(amount)?amount+"%"+(history?HookStrings.get(host, R.string.hook_previous_reading):""):"—");
+        }
+        TextView caption=(TextView)find(root,host,"textCharacters");
+        if(caption!=null)caption.setText(request.getBooleanExtra("hyperpods_preview",false)?HookStrings.get(host, R.string.hook_popup_preview):connected(request,preferences)?HookStrings.get(host, R.string.hook_connected):HookStrings.get(host, R.string.hook_case_opened));
+        for(String id:new String[]{"imageViewBoxLayout","textViewBoxBattery","textViewBoxBatteryPercent"}){
+            View box=find(root,host,id);if(box!=null)box.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private static int[] renderedSnapshot(Intent request,SharedPreferences preferences) {
+        return new int[] {
+            value(request,preferences,"left",-1),
+            value(request,preferences,"right",-1),
+            boxLevel(request,preferences),
+            value(request,preferences,"charging",0),
+            connected(request,preferences)?1:0,
+        };
+    }
+
+    private static void watchState(Activity activity,Object controller,Method detail,Intent request,SharedPreferences preferences) {
+        stopWatchingState(activity);
+        int[] last=renderedSnapshot(request,preferences);
+        SharedPreferences.OnSharedPreferenceChangeListener listener=(prefs,key)->main.post(()->{
+            if(!ReloadLifecycle.isActive()||activity.isFinishing()||activity.isDestroyed()){
+                stopWatchingState(activity);
+                return;
+            }
+            int[] next=renderedSnapshot(request,preferences);
+            if(java.util.Arrays.equals(last,next))return;
+            System.arraycopy(next,0,last,0,next.length);
+            try {
+                View root=(View)field(controller,"mView").get(controller);
+                if(root==null)return;
+                creating.set(request);
+                try { detail.invoke(controller,root); }
+                finally { creating.remove(); }
+            } catch(Exception | LinkageError error) {
+                report("refreshDetail",error);
+                try {
+                    View root=(View)field(controller,"mView").get(controller);
+                    applyDetailViews(root,request,preferences);
+                } catch(Exception | LinkageError ignored) {}
+            }
+        });
+        preferences.registerOnSharedPreferenceChangeListener(listener);
+        stateWatchers.put(activity,()->preferences.unregisterOnSharedPreferenceChangeListener(listener));
+    }
+
+    private static void stopWatchingState(Activity activity) {
+        Runnable unregister=stateWatchers.remove(activity);
+        if(unregister!=null)try{unregister.run();}catch(RuntimeException ignored){}
     }
     static void autoDismiss(Activity activity) {
         if(!ReloadLifecycle.isActive())return;
@@ -411,7 +467,11 @@ final class NativeAirPodsDialogAdapter {
                 "Native AirPods adapter skipped incompatible interface: "+operation,error);
     }
     private static int value(Intent request,SharedPreferences preferences,String key,int fallback){
-        return fresh(preferences)&&preferences.contains("native_"+key)?preferences.getInt("native_"+key,fallback):request.getIntExtra("native_"+key,fallback);
+        if(fresh(preferences)&&preferences.contains("native_"+key)){
+            int live=preferences.getInt("native_"+key,fallback);
+            if("charging".equals(key)||validLevel(live))return live;
+        }
+        return request.getIntExtra("native_"+key,fallback);
     }
     private static boolean fresh(SharedPreferences preferences){
         long age=System.currentTimeMillis()-preferences.getLong("updated",0);

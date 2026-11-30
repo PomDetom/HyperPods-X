@@ -99,4 +99,21 @@ class ConnectionNoticePolicyTest {
         policy.onBatteries(listOf(rightEarbud))
         assertTrue(policy.shouldShow(enabled = true, nowMs = 51_000L))
     }
+
+    @Test fun batteryLessLidOpenDoesNotSuppressConnectionNotice() {
+        val policy = ConnectionNoticePolicy()
+        policy.onLidOpened(nowMs = 10_000L, hasBattery = false)
+        policy.onSessionOpened(wasReadback = false, a2dpConnected = true)
+        policy.onBatteries(listOf(rightEarbud))
+        assertEquals(Decision.SHOW, policy.evaluate(enabled = true, nowMs = 12_000L))
+    }
+
+    @Test fun refreshedIslandArmsCooldownAgainstDuplicateConnectionNotice() {
+        val policy = ConnectionNoticePolicy()
+        policy.onLidOpened(nowMs = 10_000L, hasBattery = false)
+        policy.onIslandRefreshed(nowMs = 11_000L)
+        policy.onSessionOpened(wasReadback = false, a2dpConnected = true)
+        policy.onBatteries(listOf(rightEarbud))
+        assertEquals(Decision.COOLDOWN, policy.evaluate(enabled = true, nowMs = 15_000L))
+    }
 }

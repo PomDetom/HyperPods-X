@@ -22,7 +22,12 @@ class ConnectionNoticePolicy {
     private var audioReady = false
     private var lastAutomaticAtMs = Long.MIN_VALUE / 2
 
-    fun onLidOpened(nowMs: Long) {
+    @JvmOverloads
+    fun onLidOpened(nowMs: Long, hasBattery: Boolean = true) {
+        if (hasBattery) lastAutomaticAtMs = nowMs
+    }
+
+    fun onIslandRefreshed(nowMs: Long) {
         lastAutomaticAtMs = nowMs
     }
 

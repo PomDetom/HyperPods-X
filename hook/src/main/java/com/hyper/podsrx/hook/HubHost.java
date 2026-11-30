@@ -32,6 +32,7 @@ import com.hyper.podsrx.protocol.LidPresentation;
 import com.hyper.podsrx.protocol.BatteryAlert;
 import com.hyper.podsrx.protocol.BatteryAlerts;
 import com.hyper.podsrx.protocol.BatteryLedger;
+import com.hyper.podsrx.protocol.PresentationRefreshPolicy;
 import com.hyper.podsrx.protocol.Proximity;
 import com.hyper.podsrx.protocol.Reading;
 import java.lang.reflect.Method;
@@ -73,6 +74,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private final BatteryNotifier notifier;
     private final HostPopupPresenter popupPresenter;
     private final ConnectionNoticePolicy connectionNotice = new ConnectionNoticePolicy();
+    private final PresentationRefreshPolicy presentationRefresh = new PresentationRefreshPolicy();
     private final CaseThrottle caseThrottle = new CaseThrottle(CaseThrottle.REFRESH_MS);
     private final HostAacpSession hostSession;
     private final HostEarDetection earDetection;
@@ -512,9 +514,22 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     @Override public void proximity(Proximity status, long capturedAt, String source) {
         scan.heard();
         synchronized (this) { product = status.getModelId(); }
-        if (!lid.observe(status.getLidOpen(), capturedAt, source)) return;
-        synchronized (this) { ledger.apply(status.getBatteries(), status.getPrecise(), false, SystemClock.elapsedRealtime()); }
+        boolean[] readingsChanged = {false};
+        if (!lid.observe(status.getLidOpen(), capturedAt, source, () -> {
+            long now = SystemClock.elapsedRealtime();
+            boolean changed;
+            synchronized (this) {
+                expireLedgerLocked(now);
+                changed = ledger.apply(status.getBatteries(), status.getPrecise(), false, now);
+            }
+            readingsChanged[0] = changed;
+            if (changed) publishImmediate();
+            else publish();
+        })) return;
         alert();
+        if (readingsChanged[0]) {
+            refreshActivePresentation(SystemClock.elapsedRealtime());
+        }
     }
 
     @Override public void caseStatus(List<Battery> values, String source) {
@@ -522,8 +537,24 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         long now = SystemClock.elapsedRealtime();
         if (!caseThrottle.admit(values, now)) return;
         DiagnosticLog.i(TAG, "Case status " + source + ": " + describe(values));
-        synchronized (this) { ledger.apply(values, true, false, now); }
+        boolean changed;
+        synchronized (this) {
+            expireLedgerLocked(now);
+            changed = ledger.apply(values, true, false, now);
+        }
         alert();
+        if (changed) {
+            publishImmediate();
+            refreshActivePresentation(now);
+        }
+    }
+
+    /** Must be called while holding {@code synchronized (this)}. */
+    private boolean expireLedgerLocked(long now) {
+        // The control channel reports batteries only when they change, so its readings age only
+        // once it drops, counted from that moment.
+        long controlFreshAt = controlConnected() ? now : controlLostAt;
+        return ledger.expire(STALE_READING_MS, controlFreshAt, now);
     }
 
     /** Such as "L100+ R98 C89", a plus marking a charging part. */
@@ -538,14 +569,16 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     @Override public void opened() {
+        publishImmediate();
         boolean locked = context.getSystemService(KeyguardManager.class).isKeyguardLocked();
         boolean interactive = context.getSystemService(PowerManager.class).isInteractive();
+        long now = SystemClock.elapsedRealtime();
+        boolean hasBattery = PresentationRefreshPolicy.hasEarbudBattery(state.readings);
         if (preferences.getBoolean("popup_enabled", true)) {
-            synchronized (this) { connectionNotice.onLidOpened(SystemClock.elapsedRealtime()); }
+            synchronized (this) { connectionNotice.onLidOpened(now, hasBattery); }
         }
         int popup = showLidPopup(interactive, locked);
         callApp(HubWire.ON_LID, HubBundles.lid(HubBundles.LID_EVENT_OPENED, popup));
-        publish();
         if (preferences.getBoolean("auto_connect", true)) {
             if (interactive && !locked && appForeground()) {
                 try { PopupDriver.reconnectProfiles(context, address); }
@@ -563,11 +596,19 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         LidPresentation presentation = LidPresentation.select(enabled, interactive, locked,
             foreground.desktop());
         return switch (presentation) {
-            case SILENT -> HubBundles.LID_POPUP_SILENT;
+            case SILENT -> {
+                synchronized (this) { presentationRefresh.onCleared(); }
+                yield HubBundles.LID_POPUP_SILENT;
+            }
             case NOTIFICATION -> {
                 HubBundles.State current = state;
+                long now = SystemClock.elapsedRealtime();
                 popupPresenter.postNotification(current, headsetName(current),
                     HostPopupPresenter.REASON_LID_OPEN, popupTarget(current));
+                synchronized (this) {
+                    presentationRefresh.onShown(
+                        PresentationRefreshPolicy.Surface.NOTIFICATION, current.readings, now);
+                }
                 yield HubBundles.LID_POPUP_SILENT;
             }
             case NATIVE_DIALOG, NATIVE_ISLAND -> showNativeLidPopup(foreground);
@@ -576,6 +617,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
 
     private int showNativeLidPopup(PopupDriver.Foreground foreground) {
         if (foreground.desktop() && foreground.dialogOnTop()) {
+            synchronized (this) { presentationRefresh.onCleared(); }
             DiagnosticLog.i(TAG, "Reused the AirPods fast-connect dialog on the desktop");
             return HubBundles.LID_POPUP_NATIVE;
         }
@@ -583,15 +625,34 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             PopupDriver.Request request = popupRequest(false, !foreground.desktop());
             boolean submitted = foreground.desktop() ? PopupDriver.showDialog(context, request)
                 : PopupDriver.showIsland(context, request);
-            if (submitted) return HubBundles.LID_POPUP_NATIVE;
+            if (submitted) {
+                long now = SystemClock.elapsedRealtime();
+                HubBundles.State current = state;
+                synchronized (this) {
+                    if (foreground.desktop()) {
+                        presentationRefresh.onCleared();
+                    } else {
+                        presentationRefresh.onShown(
+                            PresentationRefreshPolicy.Surface.ISLAND, current.readings, now);
+                    }
+                }
+                return HubBundles.LID_POPUP_NATIVE;
+            }
             DiagnosticLog.w(TAG, "Native headset popup rejected");
         } catch (Throwable error) {
             DiagnosticLog.w(TAG, "Native headset popup unavailable", error);
         }
         if (foreground.desktop()) {
             HubBundles.State current = state;
+            long now = SystemClock.elapsedRealtime();
             popupPresenter.postNotification(current, headsetName(current),
                 HostPopupPresenter.REASON_LID_OPEN, popupTarget(current));
+            synchronized (this) {
+                presentationRefresh.onShown(
+                    PresentationRefreshPolicy.Surface.NOTIFICATION, current.readings, now);
+            }
+        } else {
+            synchronized (this) { presentationRefresh.onCleared(); }
         }
         return HubBundles.LID_POPUP_SILENT;
     }
@@ -614,6 +675,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             PopupDriver.close(context);
         }
         if (changed && !repeat) {
+            synchronized (this) { presentationRefresh.onCleared(); }
             popupPresenter.cancelNotification();
             callApp(HubWire.ON_LID, HubBundles.lid(HubBundles.LID_EVENT_CLOSED, HubBundles.LID_POPUP_SILENT));
             publish();
@@ -624,8 +686,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
 
     @Override public void onScreen(boolean on) {
         lid.screen(on);
-        // Nothing was heard with the scans off; the readings age again from now.
-        if (on) synchronized (this) { ledger.touch(SystemClock.elapsedRealtime()); }
+        if (on) {
+            boolean expired;
+            synchronized (this) { expired = expireLedgerLocked(SystemClock.elapsedRealtime()); }
+            if (expired) DiagnosticLog.i(TAG, "Hub hid stale readings on screen on");
+        }
         sight();
         publish();
     }
@@ -634,10 +699,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         long now = SystemClock.elapsedRealtime();
         boolean expired;
         synchronized (this) {
-            // The control channel reports batteries only when they change, so its readings age only
-            // once it drops, counted from that moment.
-            long controlFreshAt = controlConnected() ? now : controlLostAt;
-            expired = ledger.expire(STALE_READING_MS, controlFreshAt, now);
+            expired = expireLedgerLocked(now);
         }
         if (expired) DiagnosticLog.i(TAG, "Hub hid readings unheard for " + STALE_READING_MS / 1000 + " s; case status heard "
             + parser.caseMessages + ", decoded " + parser.caseDecoded + "; scan " + scan.mode() + ", screen " + (scan.screenOn() ? "on" : "off")
@@ -877,6 +939,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         keys.forgetUnless(next);
         ledger.clear();
         connectionNotice.reset();
+        presentationRefresh.onCleared();
+        main.post(popupPresenter::cancelNotification);
         alerts = notifier.restore(next);
         product = -1;
         sessionGeneration = hostSession.configure(hostOwned, address);
@@ -1029,22 +1093,26 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     private void onHostBatteries(long generation, List<Battery> values) {
+        long now = SystemClock.elapsedRealtime();
+        boolean readingsChanged;
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration) return;
             control = new HubBundles.Control(control.connected, control.model, control.name, control.firmware,
                 values, control.controls, control.ancPending, control.refreshUntil, control.audioRoute,
                 control.spatialEnabled, control.spatialAvailable, control.spatialPending, control.wearCount);
-            ledger.apply(values, true, true, SystemClock.elapsedRealtime());
+            expireLedgerLocked(now);
+            readingsChanged = ledger.apply(values, true, true, now);
             connectionNotice.onBatteries(values);
         }
         sight();
         alert();
-        publish();
-        maybeShowConnectionNotice();
+        if (readingsChanged) publishImmediate();
+        else publish();
+        maybeShowConnectionNotice(readingsChanged, now);
         scan.refresh();
     }
 
-    private void maybeShowConnectionNotice() {
+    private void maybeShowConnectionNotice(boolean readingsChanged, long now) {
         String bound;
         synchronized (this) {
             if (closed || !hostOwned) return;
@@ -1056,13 +1124,19 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             if (closed || !hostOwned || !bound.equalsIgnoreCase(address)) return;
             if (sysAudio) connectionNotice.onAudioChanged(true);
             boolean enabled = preferences.getBoolean("connection_popup", true);
-            decision = connectionNotice.evaluate(enabled, SystemClock.elapsedRealtime());
+            decision = connectionNotice.evaluate(enabled, now);
         }
         if (decision == ConnectionNoticePolicy.Decision.SHOW) {
+            publishImmediate();
             main.post(this::showConnectionNotice);
-        } else if (decision == ConnectionNoticePolicy.Decision.DISABLED
-                || decision == ConnectionNoticePolicy.Decision.COOLDOWN) {
-            DiagnosticLog.i(TAG, "Host connection notice skipped: " + decision);
+        } else {
+            if (decision == ConnectionNoticePolicy.Decision.DISABLED
+                    || decision == ConnectionNoticePolicy.Decision.COOLDOWN) {
+                DiagnosticLog.i(TAG, "Host connection notice skipped: " + decision);
+            }
+            if (readingsChanged) {
+                main.post(() -> refreshActivePresentation(now));
+            }
         }
     }
 
@@ -1073,6 +1147,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             current = state;
         }
         if (current.address.isEmpty()) return;
+        long now = SystemClock.elapsedRealtime();
         String name = headsetName(current);
         PendingIntent target = popupTarget(current);
         KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
@@ -1082,16 +1157,31 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         if (!interactive || locked) {
             DiagnosticLog.i(TAG, "Host connection notice: notification");
             popupPresenter.postNotification(current, name, HostPopupPresenter.REASON_CONNECTED, target);
+            synchronized (this) {
+                presentationRefresh.onShown(
+                    PresentationRefreshPolicy.Surface.NOTIFICATION, current.readings, now);
+            }
             return;
         }
         PopupDriver.Foreground fg = PopupDriver.foreground(context);
-        if (fg.dialogOnTop()) return;
+        if (fg.dialogOnTop()) {
+            synchronized (this) { presentationRefresh.onCleared(); }
+            return;
+        }
         try {
             PopupDriver.Request request = popupRequest(false, !fg.desktop());
             boolean shown = fg.desktop()
                 ? PopupDriver.showDialog(context, request)
                 : PopupDriver.showIsland(context, request);
             if (shown) {
+                synchronized (this) {
+                    if (fg.desktop()) {
+                        presentationRefresh.onCleared();
+                    } else {
+                        presentationRefresh.onShown(
+                            PresentationRefreshPolicy.Surface.ISLAND, current.readings, now);
+                    }
+                }
                 DiagnosticLog.i(TAG, "Host connection notice: " + (fg.desktop() ? "native dialog" : "native island"));
                 return;
             }
@@ -1101,6 +1191,44 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         DiagnosticLog.i(TAG, "Host connection notice: notification fallback");
         popupPresenter.postNotification(current, name, HostPopupPresenter.REASON_CONNECTED, target);
+        synchronized (this) {
+            presentationRefresh.onShown(
+                PresentationRefreshPolicy.Surface.NOTIFICATION, current.readings, now);
+        }
+    }
+
+    private void refreshActivePresentation(long now) {
+        if (closed) return;
+        HubBundles.State current = state;
+        if (current.address.isEmpty()) return;
+        PresentationRefreshPolicy.Action action;
+        synchronized (this) {
+            action = presentationRefresh.onReadings(current.readings, now);
+        }
+        if (action == PresentationRefreshPolicy.Action.UPDATE_NOTIFICATION) {
+            popupPresenter.updateNotificationIfActive(current, headsetName(current), popupTarget(current));
+            if (!popupPresenter.isActive()) {
+                synchronized (this) { presentationRefresh.onCleared(); }
+            }
+            return;
+        }
+        if (action == PresentationRefreshPolicy.Action.RESHOW_ISLAND) {
+            KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+            PowerManager power = context.getSystemService(PowerManager.class);
+            boolean locked = keyguard != null && keyguard.isKeyguardLocked();
+            boolean interactive = power == null || power.isInteractive();
+            if (!interactive || locked) return;
+            PopupDriver.Foreground fg = PopupDriver.foreground(context);
+            if (fg.desktop() || fg.dialogOnTop()) return;
+            try {
+                if (PopupDriver.showIsland(context, popupRequest(false, true))) {
+                    synchronized (this) { connectionNotice.onIslandRefreshed(now); }
+                    DiagnosticLog.i(TAG, "Refreshed native headset island with battery readings");
+                }
+            } catch (Throwable error) {
+                DiagnosticLog.w(TAG, "Native headset island refresh unavailable", error);
+            }
+        }
     }
 
     private void onHostKeys(long generation, String devAddress, Map<Integer, byte[]> pushedKeys) {
@@ -1146,7 +1274,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             if (closed || !hostOwned || generation != sessionGeneration) return;
             connectionNotice.onAudioChanged(a2dpConnected);
         }
-        maybeShowConnectionNotice();
+        maybeShowConnectionNotice(false, SystemClock.elapsedRealtime());
     }
 
     private void onHostBondLost(long generation, String devAddress) {
@@ -1160,6 +1288,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             keys.forgetUnless("");
             ledger.clear();
             connectionNotice.reset();
+            presentationRefresh.onCleared();
             loseControl();
             sessionGeneration = hostSession.configure(hostOwned, address);
             owned = hostOwned;
@@ -1167,6 +1296,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             bound = address;
             gen = sessionGeneration;
         }
+        main.post(popupPresenter::cancelNotification);
         earDetection.configure(owned, earAuto, bound);
         hostConversation.configure(owned, bound);
         hostHeadTracking.configure(owned, bound, "", "", false, gen);

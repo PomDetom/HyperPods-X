@@ -61,6 +61,14 @@ final class LidController {
 
     /** Returns whether the sample was new enough to update the readings. */
     boolean observe(boolean lidOpen, long capturedAt, String source) {
+        return observe(lidOpen, capturedAt, source, null);
+    }
+
+    /**
+     * Evaluates the lid sample and runs [onAccepted] once accepted so callers can apply the frame's
+     * readings before any synchronous open/close action renders them.
+     */
+    boolean observe(boolean lidOpen, long capturedAt, String source, Runnable onAccepted) {
         long now = SystemClock.elapsedRealtime();
         if (!lid.observe(lidOpen, capturedAt, now)) return false;
         Boolean previous = open;
@@ -68,6 +76,7 @@ final class LidController {
         boolean baseline = previous == null && now - screenOnAt < BASELINE_MS;
         if (changed) DiagnosticLog.i("HyperPods-X", "Hub lid " + (lidOpen ? "open" : "closed") + " · " + (now - capturedAt) + " ms · " + source);
         open = lidOpen;
+        if (onAccepted != null) onAccepted.run();
         if (!lidOpen) {
             actions.closed(changed, false);
             if (changed) for (long delay : CLOSE_REPEATS_MS) main.postAtTime(() -> {
