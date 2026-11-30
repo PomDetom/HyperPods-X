@@ -183,6 +183,23 @@ class ControlCommandsTest {
         assertFalse(commands.isCurrent(mode))
     }
 
+    @Test fun atomicPrepareReadbackArmsOnlyWhenUpdateAccepts() {
+        val mode = accept(0x0d, listOf(2))
+        assertFalse(commands.prepareReadback(session = 3) { false })
+        var preserved: Boolean? = null
+        commands.disconnected { preserved = it }
+        assertEquals(false, preserved)
+        assertFalse(commands.opened())
+        assertFalse(commands.isCurrent(mode))
+
+        val retry = accept(0x0d, listOf(3))
+        assertTrue(commands.prepareReadback(session = 4) { true })
+        commands.disconnected { preserved = it }
+        assertEquals(true, preserved)
+        assertTrue(commands.isCurrent(retry))
+        assertTrue(commands.opened())
+    }
+
     @Test fun offModeRequires0x34AllowingIt() {
         val offDisallowed = mapOf(0x0d to listOf(2), 0x34 to listOf(2))
         assertFalse(ControlCommands.isOffModeAllowed(offDisallowed))

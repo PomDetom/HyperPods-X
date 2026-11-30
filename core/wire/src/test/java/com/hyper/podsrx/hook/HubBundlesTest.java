@@ -378,4 +378,33 @@ public class HubBundlesTest {
         assertEquals(888, read.poses);
         assertEquals(49, read.rate);
     }
+
+    @Test public void presentationAliveTracksConnectedAndBoundedReadbackLease() {
+        HubBundles.Control connected = new HubBundles.Control(true, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x0d, new int[] {2}), false, 0L, false, false, false, false, 2);
+        HubBundles.State liveState = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", connected, false, true, 7L, null, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertTrue(liveState.controlAlive());
+        assertTrue(liveState.presentationAlive(1_000L));
+
+        HubBundles.Control readback = new HubBundles.Control(false, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x0d, new int[] {2}), false, 6_000L, true, false, false, false, 2);
+        HubBundles.State leaseState = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", readback, false, true, 7L, null, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(leaseState.controlAlive());
+        assertTrue(leaseState.presentationAlive(2_000L));
+        assertTrue(leaseState.presentationAlive(5_999L));
+        assertFalse(leaseState.presentationAlive(6_000L));
+        assertFalse(leaseState.presentationAlive(999L));
+
+        HubBundles.Control noRoute = new HubBundles.Control(false, "A3441", "AirPods", "90",
+            List.of(), Map.of(0x0d, new int[] {2}), false, 6_000L, false, false, false, false, 2);
+        HubBundles.State noRouteState = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", noRoute, false, true, 7L, null, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(noRouteState.presentationAlive(2_000L));
+
+        HubBundles.State unownedState = new HubBundles.State("AA:BB:CC:DD:EE:FF", readings(), HubBundles.LID_OPEN,
+            -1, "A3441", readback, false, false, 7L, null, true, HubBundles.SCAN_LIVE, 1, 1, 1, 1, 9L);
+        assertFalse(unownedState.presentationAlive(2_000L));
+    }
 }

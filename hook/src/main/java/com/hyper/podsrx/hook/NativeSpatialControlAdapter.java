@@ -118,6 +118,7 @@ final class NativeSpatialControlAdapter {
         adapter.listener = (prefs, key) -> {
             if (!adapter.active()) return;
             if (key == null || key.startsWith("panel_spatial_") || "native_connected".equals(key) ||
+                "panel_readback_until".equals(key) || "panel_audio_route".equals(key) ||
                 "panel_model".equals(key) || "address".equals(key) || "enabled".equals(key)) {
                 boolean force = "panel_spatial_pending".equals(key);
                 adapter.postRefresh(active, callback, invoke, force);
@@ -166,11 +167,17 @@ final class NativeSpatialControlAdapter {
     }
 
     private boolean matches(BluetoothDevice device) {
-        if (!active()) return false;
-        long age = SystemClock.elapsedRealtime() - preferences.getLong("panel_heartbeat", -1);
-        return device != null && age >= 0 && age <= 30000 && preferences.getBoolean("enabled", false) &&
-            preferences.getBoolean("native_connected", false) && HeadsetModels.nativeControls(preferences.getString("panel_model", "")) &&
-            device.getAddress().equalsIgnoreCase(preferences.getString("address", ""));
+        if (!active() || device == null) return false;
+        return NativeControlWire.isPresentationTarget(
+            device.getAddress(),
+            preferences.getString("address", ""),
+            preferences.getString("panel_model", ""),
+            preferences.getBoolean("enabled", false),
+            preferences.getBoolean("native_connected", false),
+            preferences.getBoolean("panel_audio_route", false),
+            preferences.getLong("panel_readback_until", 0),
+            preferences.getLong("panel_heartbeat", -1),
+            SystemClock.elapsedRealtime());
     }
 
     private int state() {

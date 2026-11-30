@@ -342,13 +342,43 @@ final class HostAacpSession {
 
     void requestReadbackRestart(long expectedGeneration) {
         BluetoothSocket toClose;
+        String target;
+        boolean liveAudio;
+        long gen;
         synchronized (lock) {
             if (closed || !enabled || (expectedGeneration > 0L && expectedGeneration != generation)) return;
             toClose = activeSocket;
-            reconnectRequested = true;
-            lock.notifyAll();
+            target = address;
+            liveAudio = a2dpUp || hfpUp;
+            gen = generation;
         }
+        if (toClose == null) return;
+        if (!liveAudio && !target.isEmpty()) {
+            liveAudio = NativeControlHost.isSystemAudioConnected(context, target);
+        }
+        final boolean audioNow = liveAudio;
+        final long currentSession = socketSessionSeq.get();
+        final long until = SystemClock.elapsedRealtime() + ControlCommands.READBACK_WINDOW_MS;
+        boolean armed = commands.prepareReadback(currentSession, () -> {
+            synchronized (stateLock) {
+                if (!sessionConnected) return false;
+                lastAudioRoute = lastAudioRoute || audioNow;
+                controlRefreshUntil = until;
+                return true;
+            }
+        });
+        if (!armed) return;
+        watchdogs.schedule(() -> expireReadbackWindow(until, gen),
+            ControlCommands.READBACK_WINDOW_MS, TimeUnit.MILLISECONDS);
+        DiagnosticLog.i(TAG, "Host AACP reopening channel for state readback");
+        emitSnapshot(gen);
         closeQuietly(toClose);
+        synchronized (lock) {
+            if (!closed && enabled && gen == generation) {
+                reconnectRequested = true;
+                lock.notifyAll();
+            }
+        }
     }
 
     void close() {
@@ -486,18 +516,31 @@ final class HostAacpSession {
     private void handleReadbackTimeout(ControlCommands.Command cmd, BluetoothSocket targetSocket,
             long writtenSession, long gen) {
         BluetoothSocket current;
+        String target;
+        boolean liveAudio;
         synchronized (lock) {
             if (closed || !enabled || gen != generation) return;
             current = activeSocket;
+            target = address;
+            liveAudio = a2dpUp || hfpUp;
         }
         if (current != targetSocket || !commands.claimReadback(cmd)) return;
 
         try {
-            commands.prepareReadback(writtenSession);
-            final long until = SystemClock.elapsedRealtime() + ControlCommands.READBACK_WINDOW_MS;
-            synchronized (stateLock) {
-                controlRefreshUntil = until;
+            if (!liveAudio && !target.isEmpty()) {
+                liveAudio = NativeControlHost.isSystemAudioConnected(context, target);
             }
+            final boolean audioNow = liveAudio;
+            final long until = SystemClock.elapsedRealtime() + ControlCommands.READBACK_WINDOW_MS;
+            boolean armed = commands.prepareReadback(writtenSession, () -> {
+                synchronized (stateLock) {
+                    if (!sessionConnected) return false;
+                    lastAudioRoute = lastAudioRoute || audioNow;
+                    controlRefreshUntil = until;
+                    return true;
+                }
+            });
+            if (!armed) return;
             watchdogs.schedule(() -> expireReadbackWindow(until, gen),
                 ControlCommands.READBACK_WINDOW_MS, TimeUnit.MILLISECONDS);
             DiagnosticLog.i(TAG, "Host AACP reopening channel for setting readback (token=" + cmd.getToken() + ")");
@@ -574,6 +617,8 @@ final class HostAacpSession {
         if (device == null) return;
         String target;
         long gen;
+        boolean updateAudioRoute = false;
+        boolean nextAudio = false;
         synchronized (lock) {
             target = address;
             gen = generation;
@@ -617,6 +662,8 @@ final class HostAacpSession {
                 boolean nextA2dp = state == BluetoothProfile.STATE_CONNECTED;
                 a2dpUp = nextA2dp;
                 if (a2dpUp) { aclUp = true; reconnectRequested = true; }
+                updateAudioRoute = enabled;
+                nextAudio = a2dpUp || hfpUp;
                 lock.notifyAll();
                 if (enabled && (prevA2dp != nextA2dp || state == BluetoothProfile.STATE_DISCONNECTED)) {
                     main.post(() -> listener.onAudioReadyChanged(gen, nextA2dp));
@@ -625,7 +672,24 @@ final class HostAacpSession {
                 int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
                 hfpUp = state == BluetoothProfile.STATE_CONNECTED;
                 if (hfpUp) { aclUp = true; reconnectRequested = true; }
+                updateAudioRoute = enabled;
+                nextAudio = a2dpUp || hfpUp;
                 lock.notifyAll();
+            }
+        }
+        if (updateAudioRoute) {
+            if (!nextAudio) {
+                nextAudio = NativeControlHost.isSystemAudioConnected(context, target);
+            }
+            boolean routeChanged = false;
+            synchronized (stateLock) {
+                if (sessionConnected && lastAudioRoute != nextAudio) {
+                    lastAudioRoute = nextAudio;
+                    routeChanged = true;
+                }
+            }
+            if (routeChanged) {
+                emitSnapshot(gen);
             }
         }
     }
@@ -809,11 +873,12 @@ final class HostAacpSession {
                 liveA2dp = a2dpUp;
             }
             if (!liveA2dp) liveA2dp = NativeControlHost.isSystemAudioConnected(context, target);
+            boolean liveAudio = audioRoute || liveA2dp;
             long socketSession = socketSessionSeq.incrementAndGet();
             boolean wasReadback = commands.opened();
             synchronized (stateLock) {
                 sessionConnected = true;
-                lastAudioRoute = audioRoute;
+                lastAudioRoute = liveAudio;
                 if (!wasReadback || controlRefreshUntil <= SystemClock.elapsedRealtime()) {
                     lastControls.clear();
                     lastEqualizer = null;
@@ -822,7 +887,7 @@ final class HostAacpSession {
             }
             DiagnosticLog.i(TAG, "Host AACP L2CAP channel connected (session=" + socketSession
                 + (wasReadback ? ", readback" : "") + ")");
-            listener.onConnected(gen, audioRoute, liveA2dp, wasReadback);
+            listener.onConnected(gen, liveAudio, liveA2dp, wasReadback);
 
             OutputStream output = socket.getOutputStream();
             List<byte[]> frames = AacpSessionPolicy.INSTANCE.handshakeFrames();

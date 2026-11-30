@@ -164,15 +164,24 @@ class ControlCommands(private val allowed: (Int, List<Int>) -> Boolean, private 
     fun releaseReadback() = synchronized(lock) { readbackScheduled = false }
 
     fun prepareReadback(session: Long) {
+        synchronized(lock) {
+            readingBack = true
+            readbackStartedInSession = session
+        }
+    }
+
+    fun prepareReadback(session: Long, update: () -> Boolean): Boolean = synchronized(lock) {
+        if (!update()) return false
         readingBack = true
         readbackStartedInSession = session
+        true
     }
 
     /** A new session opened; returns whether a readback asked for it. */
-    fun opened(): Boolean {
+    fun opened(): Boolean = synchronized(lock) {
         val was = readingBack
         readingBack = false
-        return was
+        was
     }
 
     /** A mode report in a session after the readback began completes the readback. */

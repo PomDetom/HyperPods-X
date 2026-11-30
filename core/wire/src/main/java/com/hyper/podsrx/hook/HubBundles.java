@@ -795,6 +795,14 @@ public final class HubBundles {
             return (hostOwned || appAlive) && control.connected;
         }
 
+        /** Whether native panels should keep showing the last known controls during a bounded readback lease. */
+        public boolean presentationAlive(long nowElapsedMs) {
+            if (controlAlive()) return true;
+            return (hostOwned || appAlive) && control.audioRoute
+                && nowElapsedMs < control.refreshUntil
+                && control.refreshUntil - nowElapsedMs <= 5_000L;
+        }
+
         public Bundle toBundle() {
             Bundle out = new Bundle();
             out.putInt("version", HubWire.VERSION);

@@ -991,7 +991,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     }
 
     private void onHostMotionStateChanged(boolean urgent) {
-        if (closed) return;
+        synchronized (this) {
+            if (closed || spatialPending) return;
+        }
         if (urgent) publishImmediate();
         else publish();
     }

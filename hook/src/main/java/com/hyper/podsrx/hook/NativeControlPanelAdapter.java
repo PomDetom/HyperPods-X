@@ -561,7 +561,7 @@ final class NativeControlPanelAdapter {
         Context context = detail.getContext();
         Object info = deviceInfo.invoke(detail);
         String detailTarget = info == null ? null : (String) address.get(info);
-        if (cardTarget(context, detailTarget)) {
+        if (cardTarget(context, detailTarget) && !preferences.getBoolean("panel_spatial_pending", false)) {
             applyThreeStateSpatial(detail, currentSpatialState(detailTarget));
         }
         String pkg = context.getPackageName();
