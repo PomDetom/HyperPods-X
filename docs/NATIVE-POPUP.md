@@ -4,7 +4,7 @@ HyperPods-X 在小米蓝牙扩展主进程 `com.xiaomi.bluetooth` 中扫描广�
 
 ## 广播与盒盖状态
 
-- Hub 的 `ScanEngine` 登记 Apple 邻近配对 `07 19` 与充电盒状态 `07 11` 的 BLE 扫描。历史真机取证中，ROM 未自行登记这两类 Apple 过滤扫描。当前 Hub 在熄屏时暂停自己的扫描，并按已有音频连接与电量来源维护状态。 [Hub 迁移真机记录](https://github.com/YeFeng233/HyperPods-X/pull/2)
+- Hub 的 `ScanEngine` 登记 Apple 邻近配对 `07 19` 与充电盒状态 `07 11`（含直出与 `12 02` 前置格式）的 BLE 扫描。历史真机取证中，ROM 未自行登记这两类 Apple 过滤扫描。当前 Hub 在熄屏时暂停自己的扫描，并按已有音频连接与电量来源维护状态。 [Hub 迁移真机记录](https://github.com/YeFeng233/HyperPods-X/pull/2)
 - `LidRelayHost` 也接收 Android 蓝牙栈交给原生 Provider 的邻近配对广播，在小米蓝牙进程内直接提交 Hub。Hub 用已绑定设备的身份材料核验广播，解密后由盒盖状态机判定打开、确认和关闭。
 - 合盖展示与自动连接分别判断。合盖时 Hub 请求关闭自己的原生提示与兜底通知，并通知运行中的 App。控制会话及其可用性见 [当前架构](ARCHITECTURE.md)。
 

@@ -26,6 +26,16 @@ class CaseStatusTest {
         assertEquals(Battery(4, 100, true, true), values.first { it.component == 4 })
         assertEquals(Battery(2, 99, true, true), values.first { it.component == 2 })
     }
+    @Test fun findMyPrefixedCaseStatusIsExtractedAndDecoded() {
+        val mfgData = byteArrayOf(0x12, 0x02, 0xec.toByte(), 0x02) + message("29200ce2e4e35b02000400" + "00ad050100")
+        val extracted = AppleAdvertisement.proximityMessages(mfgData)
+        assertEquals(1, extracted.size)
+        assertEquals(CaseStatusCodec.LENGTH + 2, extracted.single().size)
+        val values = CaseStatusCodec.decode(extracted.single(), key)!!
+        assertEquals(Battery(8, 98, true, true), values.first { it.component == 8 })
+        assertEquals(Battery(4, 100, true, true), values.first { it.component == 4 })
+        assertEquals(Battery(2, 99, true, true), values.first { it.component == 2 })
+    }
     @Test fun earbudsOutsideTheCaseLeaveOnlyTheCase() {
         val values = CaseStatusCodec.decode(message("29200344ff805b02000000002e060000"), key)!!
         assertNull(values.first { it.component == 4 }.level)

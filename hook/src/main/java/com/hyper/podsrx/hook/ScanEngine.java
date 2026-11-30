@@ -18,7 +18,9 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import com.hyper.podsrx.protocol.CaseStatusCodec;
 import com.hyper.podsrx.protocol.PresenceTracker;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * The hub's two Apple scans, run as uid 1002 so the app's start quota and freezes do not apply.
@@ -208,14 +210,15 @@ final class ScanEngine {
         }
     }
 
+    private static final int FIND_MY_PREFIX_LENGTH = 4;
+
     /**
      * The case status is connectable, so the stack leaves it on the regular scan path. The
-     * offloaded filter only matched once the pattern spanned the whole payload.
+     * offloaded filter only matched once each pattern spanned the whole payload: direct 19-byte
+     * 07 11 messages and 23-byte messages prefixed with a 4-byte 12 02 Find My TLV.
      */
     private void startBox(BluetoothLeScanner scanner) {
         if (!due(boxStartedAt)) return;
-        byte[] pattern = new byte[CaseStatusCodec.LENGTH + 2], mask = new byte[CaseStatusCodec.LENGTH + 2];
-        pattern[0] = 7; pattern[1] = (byte) CaseStatusCodec.LENGTH; mask[0] = -1; mask[1] = -1;
         ScanCallback callback = new Callback(HookStrings.get(context, R.string.hook_scan_case)) {
             @Override boolean current() { return box == this; }
             @Override void failed() { box = null; }
@@ -223,7 +226,7 @@ final class ScanEngine {
         box = callback;
         boxStartedAt = SystemClock.elapsedRealtime();
         try {
-            scanner.startScan(Collections.singletonList(new ScanFilter.Builder().setManufacturerData(0x004c, pattern, mask).build()),
+            scanner.startScan(boxFilters(),
                 new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).setLegacy(true).setReportDelay(0).build(), callback);
             starts++;
         } catch (RuntimeException error) {
@@ -231,6 +234,27 @@ final class ScanEngine {
             DiagnosticLog.w(TAG, "Hub case scan did not start", error);
             main.postDelayed(evaluate, RETRY_MS);
         }
+    }
+
+    private static List<ScanFilter> boxFilters() {
+        byte[] directPattern = new byte[CaseStatusCodec.LENGTH + 2];
+        byte[] directMask = new byte[CaseStatusCodec.LENGTH + 2];
+        directPattern[0] = 7; directPattern[1] = (byte) CaseStatusCodec.LENGTH;
+        directMask[0] = -1; directMask[1] = -1;
+
+        byte[] prefixedPattern = new byte[FIND_MY_PREFIX_LENGTH + CaseStatusCodec.LENGTH + 2];
+        byte[] prefixedMask = new byte[FIND_MY_PREFIX_LENGTH + CaseStatusCodec.LENGTH + 2];
+        prefixedPattern[0] = 0x12; prefixedPattern[1] = 2;
+        prefixedMask[0] = -1; prefixedMask[1] = -1;
+        prefixedPattern[FIND_MY_PREFIX_LENGTH] = 7;
+        prefixedPattern[FIND_MY_PREFIX_LENGTH + 1] = (byte) CaseStatusCodec.LENGTH;
+        prefixedMask[FIND_MY_PREFIX_LENGTH] = -1;
+        prefixedMask[FIND_MY_PREFIX_LENGTH + 1] = -1;
+
+        return Arrays.asList(
+            new ScanFilter.Builder().setManufacturerData(0x004c, directPattern, directMask).build(),
+            new ScanFilter.Builder().setManufacturerData(0x004c, prefixedPattern, prefixedMask).build()
+        );
     }
 
     private void stopLive() {
