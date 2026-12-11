@@ -3,35 +3,39 @@ package com.hyper.podsrx.hook;
 import android.app.Application;
 import android.bluetooth.BluetoothDevice;
 import android.content.SharedPreferences;
-import android.net.Uri;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import io.github.libxposed.api.XposedModule;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** Keeps the native spatial button on the same per-device renderer as the app. */
 final class NativeSpatialControlAdapter {
-    private static final Uri REPOSITORY = Uri.parse("content://com.android.bluetooth.ble.app.headsetdata.provider/airpodsRepository");
-    private final SharedPreferences preferences;
+    private final HubReader preferences;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "HyperPods-native-spatial");
+        thread.setDaemon(true);
+        return thread;
+    });
     private volatile Object profile;
     private int lastState = -2;
-    private volatile int pendingTarget = -1;
+    private volatile Request pending;
     private SharedPreferences.OnSharedPreferenceChangeListener listener;
     private volatile boolean closed;
-    private final AtomicInteger commands = new AtomicInteger();
 
-    private NativeSpatialControlAdapter(SharedPreferences preferences) { this.preferences = preferences; }
+    private record Request(NativePanelCommand command, int mode) {}
 
-    static void install(XposedModule module, ClassLoader loader, SharedPreferences preferences) throws Exception {
+    private NativeSpatialControlAdapter(HubReader preferences) { this.preferences = preferences; }
+
+    static NativeSpatialControlAdapter install(XposedModule module, ClassLoader loader, HubReader preferences) throws Exception {
         NativeSpatialControlAdapter adapter = new NativeSpatialControlAdapter(preferences);
         ReloadLifecycle.add(adapter::close);
         ReloadLifecycle.rejectWhile(() -> {
-            synchronized (adapter) { return adapter.commands.get() != 0; }
+            synchronized (adapter) { return adapter.pending != null; }
         });
         Class<?> type = Class.forName("com.miui.headset.runtime.ProfileContext", false, loader);
         Method write = type.getDeclaredMethod("setAudioEffectState", BluetoothDevice.class, String.class, int.class);
@@ -43,77 +47,53 @@ final class NativeSpatialControlAdapter {
         Field singleton = type.getField("INSTANCE");
         module.hook(read).intercept(chain -> {
             BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
-            boolean matched;
-            boolean shouldPull = false;
-            synchronized (adapter) {
-                matched = adapter.matches(device);
-                if (matched) {
-                    adapter.profile = chain.getThisObject();
-                    if (adapter.pendingTarget >= 0) return adapter.pendingTarget;
-                    shouldPull = preferences instanceof HubReader && Looper.myLooper() != Looper.getMainLooper();
-                }
+            if (!adapter.matches(device)) return chain.proceed();
+            adapter.profile = chain.getThisObject();
+            if (adapter.previewMode(device.getAddress()) < 0 && Looper.myLooper() != Looper.getMainLooper()) {
+                preferences.pull();
+                if (!adapter.matches(device)) return chain.proceed();
             }
-            if (!matched) return chain.proceed();
-            if (shouldPull) ((HubReader) preferences).pull();
-            synchronized (adapter) {
-                if (adapter.matches(device)) {
-                    adapter.profile = chain.getThisObject();
-                    return adapter.state();
-                }
-            }
-            return chain.proceed();
+            return adapter.state(device.getAddress());
         });
         module.hook(write).intercept(chain -> {
             BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
-            boolean matched;
-            synchronized (adapter) {
-                matched = adapter.matches(device);
-                if (matched) {
-                    adapter.profile = chain.getThisObject();
-                    if (!ReloadLifecycle.canStartOperation()) {
-                        adapter.postRefresh(active, callback, invoke, true);
-                        return null;
-                    }
-                    adapter.commands.incrementAndGet();
-                }
-            }
-            if (!matched) return chain.proceed();
-            try {
+            if (!adapter.matches(device)) return chain.proceed();
             int value = (int) chain.getArg(2);
-            if (value < 0 || value > 2 || adapter.state() < 0 || preferences.getBoolean("panel_spatial_pending", false)) {
-                adapter.postRefresh(active, callback, invoke, true);
-                return null;
-            }
-            try {
-                Application context = (Application) application.invoke(null);
-                if (context == null) {
+            Request request;
+            synchronized (adapter) {
+                adapter.profile = chain.getThisObject();
+                if (!ReloadLifecycle.canStartOperation() || value < 0 || value > 2 ||
+                        adapter.pending != null || !preferences.getBoolean("panel_spatial_available", false) ||
+                        preferences.getBoolean("panel_spatial_pending", false)) {
                     adapter.postRefresh(active, callback, invoke, true);
                     return null;
                 }
-                synchronized (adapter) { adapter.pendingTarget = value; }
-                Bundle request = new Bundle();
-                request.putParcelable(BluetoothDevice.EXTRA_DEVICE, device);
-                request.putString("extra_key", "hyperpods_spatial");
-                request.putString("extra_value", value == 2 ? "02" : value == 1 ? "01" : "00");
-                Bundle answer = context.getContentResolver().call(REPOSITORY, "airpodsRepository", "send_command", request);
-                if (answer != null && answer.getInt("extra_command_state", 0) == 1) {
-                    if (preferences instanceof HubReader reader) reader.pull();
-                    synchronized (adapter) { adapter.pendingTarget = -1; }
-                    adapter.postRefresh(active, callback, invoke, false);
-                } else {
-                    synchronized (adapter) { adapter.pendingTarget = -1; }
-                    adapter.postRefresh(active, callback, invoke, true);
-                }
-            } catch (ReflectiveOperationException | RuntimeException error) {
-                DiagnosticLog.w("HyperPods-X", "Native spatial command unavailable", error);
-                synchronized (adapter) { adapter.pendingTarget = -1; }
-                adapter.postRefresh(active, callback, invoke, true);
+                request = new Request(new NativePanelCommand(preferences.state()), value);
+                if (!request.command().address().equalsIgnoreCase(device.getAddress())) return null;
+                adapter.pending = request;
+            }
+            adapter.postRefresh(active, callback, invoke, false);
+            try {
+                adapter.worker.execute(() -> {
+                    boolean accepted = false;
+                    try {
+                        Application context = (Application) application.invoke(null);
+                        if (context != null) {
+                            accepted = request.command().send(context, preferences, device, "hyperpods_spatial", value, value == 2);
+                        }
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                    } catch (ReflectiveOperationException | RuntimeException error) {
+                        DiagnosticLog.w("HyperPods-X", "Native spatial command unavailable", error);
+                    } finally {
+                        adapter.complete(request, active, callback, invoke, accepted);
+                    }
+                });
+            } catch (RuntimeException error) {
+                adapter.complete(request, active, callback, invoke, false);
+                DiagnosticLog.w("HyperPods-X", "Could not schedule native spatial command", error);
             }
             return null;
-            } finally {
-                synchronized (adapter) { adapter.pendingTarget = -1; }
-                adapter.commands.decrementAndGet();
-            }
         });
         adapter.listener = (prefs, key) -> {
             if (!adapter.active()) return;
@@ -138,6 +118,18 @@ final class NativeSpatialControlAdapter {
                 DiagnosticLog.w("HyperPods-X", "Existing native spatial profile unavailable", error);
             }
         });
+        return adapter;
+    }
+
+    private void complete(Request request, Method active, Method callback, Method invoke, boolean accepted) {
+        main.post(() -> {
+            synchronized (this) {
+                if (pending != request) return;
+                pending = null;
+            }
+            refresh(active, callback, invoke, !accepted);
+            preferences.changed();
+        });
     }
 
     private synchronized void postRefresh(Method active, Method callback, Method invoke, boolean force) {
@@ -146,15 +138,12 @@ final class NativeSpatialControlAdapter {
 
     private void refresh(Method active, Method callback, Method invoke, boolean force) {
         if (!active()) return;
-        Object current;
-        synchronized (this) {
-            if (commands.get() != 0 || pendingTarget >= 0 || preferences.getBoolean("panel_spatial_pending", false)) return;
-            current = profile;
-        }
+        Object current = profile;
         if (current == null) return;
         try {
-            if (!matches((BluetoothDevice) active.invoke(current))) return;
-            int state = state();
+            BluetoothDevice device = (BluetoothDevice) active.invoke(current);
+            if (!matches(device)) return;
+            int state = state(device.getAddress());
             if (!force && state == lastState) return;
             Object listener = callback.invoke(current);
             if (listener != null) {
@@ -180,10 +169,16 @@ final class NativeSpatialControlAdapter {
             SystemClock.elapsedRealtime());
     }
 
-    private int state() {
+    int previewMode(String address) {
+        Request request = pending;
+        return request != null && request.command().address().equalsIgnoreCase(address)
+            && request.command().matches(preferences.state()) ? request.mode() : -1;
+    }
+
+    private int state(String address) {
+        int preview = previewMode(address);
+        if (preview >= 0) return preview;
         if (!preferences.getBoolean("panel_spatial_available", false)) return -1;
-        int pending = pendingTarget;
-        if (pending >= 0 && pending <= 2) return pending;
         return preferences.getInt("panel_spatial_mode",
             preferences.getBoolean("panel_spatial_enabled", false) ? 1 : 0);
     }
@@ -191,9 +186,9 @@ final class NativeSpatialControlAdapter {
     private boolean active() { return !closed && ReloadLifecycle.isActive(); }
 
     private synchronized void close() {
-        if (commands.get() != 0) throw new IllegalStateException("Native spatial request is still running");
+        if (pending != null) throw new IllegalStateException("Native spatial request is still running");
         closed = true;
-        pendingTarget = -1;
+        worker.shutdownNow();
         if (listener != null) preferences.unregisterOnSharedPreferenceChangeListener(listener);
         listener = null;
         main.removeCallbacksAndMessages(null);

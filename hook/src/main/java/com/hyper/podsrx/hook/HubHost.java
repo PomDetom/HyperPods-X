@@ -257,6 +257,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             @Override public void onMotionPacket(long generation, byte[] packet) {
                 HubHost.this.onHostMotionPacket(generation, packet);
             }
+            @Override public void onMotionOwner(long generation, int owner) {
+                hostHeadTracking.onMotionOwner(generation, owner);
+            }
             @Override public void onCommandResult(HubBundles.CommandResult result) {
                 HubHost.this.onHostCommandResult(result);
             }

@@ -22,6 +22,7 @@ import com.hyper.podsrx.protocol.AacpSessionPolicy;
 import com.hyper.podsrx.protocol.Battery;
 import com.hyper.podsrx.protocol.ControlCommands;
 import com.hyper.podsrx.protocol.Event;
+import com.hyper.podsrx.protocol.MotionCodec;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -64,6 +65,7 @@ final class HostAacpSession {
         void onConversation(long generation, String address, Event.Conversation conversation);
         void onAudioSource(long generation, int state);
         void onMotionPacket(long generation, byte[] packet);
+        void onMotionOwner(long generation, int owner);
         void onCommandResult(HubBundles.CommandResult result);
         void onDisconnected(long generation);
         void onBondLost(long generation, String address);
@@ -948,6 +950,9 @@ final class HostAacpSession {
                             if (commands.endsReadback(ctrl.getId(), socketSession)) {
                                 controlRefreshUntil = 0L;
                             }
+                        }
+                        if (ctrl.getId() == MotionCodec.OWNERSHIP_CONTROL && values.length > 0) {
+                            listener.onMotionOwner(gen, values[0]);
                         }
                         ControlCommands.Report report = commands.onControl(ctrl.getId(), raw);
                         if (report.getExpected() != null && report.getMatched()) {

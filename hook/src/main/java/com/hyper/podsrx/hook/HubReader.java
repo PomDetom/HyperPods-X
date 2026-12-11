@@ -39,6 +39,8 @@ final class HubReader implements SharedPreferences {
     private volatile Context context;
     private BroadcastReceiver receiver;
     private boolean closed;
+    private long pullSequence;
+    private long appliedPull;
 
     private HubReader(Supplier<HubBundles.State> local) {
         this.local = local;
@@ -104,13 +106,23 @@ final class HubReader implements SharedPreferences {
         if (local != null) return;
         Context context = attach();
         if (context == null) return;
-        triedAt = SystemClock.elapsedRealtime();
+        long attempt;
+        synchronized (this) {
+            if (closed) return;
+            attempt = ++pullSequence;
+            triedAt = SystemClock.elapsedRealtime();
+        }
         try {
             Bundle answer = context.getContentResolver().call(Uri.parse(HubWire.PROVIDER_URI), HubWire.STATE_METHOD, null, null);
             if (answer == null) return;
-            state = HubBundles.State.from(answer);
-            loaded = true;
-            Compatibility.hubStarted(state.started);
+            HubBundles.State snapshot = HubBundles.State.from(answer);
+            synchronized (this) {
+                if (closed || attempt < appliedPull) return;
+                appliedPull = attempt;
+                state = snapshot;
+                loaded = true;
+                Compatibility.hubStarted(snapshot.started);
+            }
         } catch (RuntimeException error) {
             DiagnosticLog.w(TAG, "Hub snapshot unavailable", error);
         }

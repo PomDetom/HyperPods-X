@@ -22,10 +22,13 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityEvent;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
+import com.hyper.podsrx.protocol.ControlCommands;
+import com.hyper.podsrx.protocol.NoiseModeSelection;
 import io.github.libxposed.api.XposedModule;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -45,7 +48,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class NativeControlPanelAdapter {
     private static volatile NativeControlPanelAdapter installedAdapter;
     private static final Uri REPOSITORY = Uri.parse("content://com.android.bluetooth.ble.app.headsetdata.provider/airpodsRepository");
-    private final SharedPreferences preferences;
+    private final HubReader preferences;
+    private final NativeSpatialControlAdapter spatialControls;
     private final Method deviceInfo;
     private final Field address;
     private final Method modeVisible;
@@ -56,7 +60,6 @@ final class NativeControlPanelAdapter {
     private final Method artwork;
     private final Field nativeItems;
     private final Class<?> detailType;
-    private static final long OPTIMISTIC_MS = 3000L;
     private static final long OPTIMISTIC_TIMEOUT_CHECK_MS = 3050L;
     private static final long ADAPTIVE_THROTTLE_MS = 100L;
     private static final long ADAPTIVE_OPTIMISTIC_MS = 1500L;
@@ -95,6 +98,11 @@ final class NativeControlPanelAdapter {
         thread.setDaemon(true);
         return thread;
     });
+    private final ExecutorService noiseCommands = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "HyperPods-native-noise");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private static final class CompactState {
         boolean volumeSaved;
@@ -117,25 +125,11 @@ final class NativeControlPanelAdapter {
         int origMoreSettingsVis = View.VISIBLE;
         boolean findViaMiRing;
         WeakReference<LinearLayout> quickRow = new WeakReference<>(null);
-        WeakReference<LinearLayout> findTile = new WeakReference<>(null);
-        WeakReference<LinearLayout> convTile = new WeakReference<>(null);
-        WeakReference<LinearLayout> persTile = new WeakReference<>(null);
-        WeakReference<LinearLayout> settingsTile = new WeakReference<>(null);
-        WeakReference<NativeQuickActionIconView> findIcon = new WeakReference<>(null);
-        WeakReference<NativeQuickActionIconView> convIcon = new WeakReference<>(null);
-        WeakReference<NativeQuickActionIconView> persIcon = new WeakReference<>(null);
-        WeakReference<NativeQuickActionIconView> settingsIcon = new WeakReference<>(null);
-        WeakReference<TextView> findLabel = new WeakReference<>(null);
-        WeakReference<TextView> convLabel = new WeakReference<>(null);
-        WeakReference<TextView> persLabel = new WeakReference<>(null);
-        WeakReference<TextView> settingsLabel = new WeakReference<>(null);
-        int convOptimistic;
-        long convOptimisticUntil;
-        boolean convSawPending;
-        int persOptimistic;
-        long persOptimisticUntil;
-        boolean persSawPending;
-        long lastQuickRequest;
+        WeakReference<NativeQuickActionTile> findTile = new WeakReference<>(null);
+        WeakReference<NativeQuickActionTile> settingsTile = new WeakReference<>(null);
+        final QuickToggle conversation = new QuickToggle(0x28, "hyperpods_conversation");
+        final QuickToggle personalized = new QuickToggle(0x26, "hyperpods_personalized");
+        String quickAddress;
 
         boolean chromeSaved;
         boolean chromeApplied;
@@ -144,56 +138,33 @@ final class NativeControlPanelAdapter {
         int origHeaderPadL, origHeaderPadT, origHeaderPadR, origHeaderPadB;
         int origIconWidth = ViewGroup.LayoutParams.WRAP_CONTENT;
         int origIconHeight = ViewGroup.LayoutParams.WRAP_CONTENT;
+    }
 
-        int resolveQuickToggle(boolean conversation, int confirmed, boolean pending, long now) {
-            int optimistic = conversation ? convOptimistic : persOptimistic;
-            long until = conversation ? convOptimisticUntil : persOptimisticUntil;
-            boolean sawPending = conversation ? convSawPending : persSawPending;
-            if (confirmed != 1 && confirmed != 2) {
-                clearQuickOptimistic(conversation);
-                return 0;
-            }
-            if (optimistic == 0) return confirmed;
-            if (confirmed == optimistic) {
-                clearQuickOptimistic(conversation);
-                return confirmed;
-            }
-            if (pending) {
-                sawPending = true;
-                if (conversation) convSawPending = true; else persSawPending = true;
-            }
-            if (now >= until || (sawPending && !pending)) {
-                clearQuickOptimistic(conversation);
-                return confirmed;
-            }
-            return optimistic;
+    private static final class QuickToggle {
+        final int controlId;
+        final String commandKey;
+        WeakReference<NativeQuickActionTile> tile = new WeakReference<>(null);
+        QuickToggleRequest preview;
+
+        QuickToggle(int controlId, String commandKey) {
+            this.controlId = controlId;
+            this.commandKey = commandKey;
         }
 
-        void startQuickOptimistic(boolean conversation, int value, boolean pending) {
-            long until = SystemClock.elapsedRealtime() + OPTIMISTIC_MS;
-            if (conversation) {
-                convOptimistic = value;
-                convOptimisticUntil = until;
-                convSawPending = pending;
-            } else {
-                persOptimistic = value;
-                persOptimisticUntil = until;
-                persSawPending = pending;
-            }
-        }
-
-        void clearQuickOptimistic(boolean conversation) {
-            if (conversation) {
-                convOptimistic = 0;
-                convOptimisticUntil = 0;
-                convSawPending = false;
-            } else {
-                persOptimistic = 0;
-                persOptimisticUntil = 0;
-                persSawPending = false;
-            }
+        void clear() {
+            tile.clear();
+            preview = null;
         }
     }
+
+    private record QuickToggleRequest(String address, long hubStarted, long generation, int value) {
+        boolean matches(HubBundles.State state) {
+            return address.equalsIgnoreCase(state.address) && hubStarted == state.started
+                && generation == state.sessionGeneration;
+        }
+    }
+
+    private record NoiseRequest(NativePanelCommand command, NoiseModeSelection selection) {}
 
     private static final class Panel {
         final WeakReference<View> detail;
@@ -206,11 +177,8 @@ final class NativeControlPanelAdapter {
         Drawable originalAncBackground;
         boolean ancFused;
         String address;
-        long lastRequest;
         int lastMode;
-        int optimisticMode;
-        long optimisticUntil;
-        boolean sawPending;
+        NoiseRequest noiseRequest;
         int optimisticAdaptive = -1;
         long optimisticAdaptiveUntil;
         int lastSubmittedAdaptive = -1;
@@ -223,18 +191,6 @@ final class NativeControlPanelAdapter {
             this.adaptive = new WeakReference<>(adaptive);
             this.address = address;
             for (int i = 0; i < card.getChildCount(); i++) nativeOrder.add(new WeakReference<>(card.getChildAt(i)));
-        }
-
-        void startOptimistic(int mode, boolean pending) {
-            optimisticMode = mode;
-            optimisticUntil = SystemClock.elapsedRealtime() + OPTIMISTIC_MS;
-            sawPending = pending;
-        }
-
-        void clearOptimistic() {
-            optimisticMode = 0;
-            optimisticUntil = 0;
-            sawPending = false;
         }
 
         void startAdaptiveOptimistic(int value) {
@@ -265,22 +221,9 @@ final class NativeControlPanelAdapter {
             return optimisticAdaptive;
         }
 
-        int resolveDisplayMode(int confirmed, boolean pending, long now) {
-            if (confirmed < 1 || confirmed > 4) {
-                clearOptimistic();
-                return 0;
-            }
-            if (optimisticMode == 0) return confirmed;
-            if (confirmed == optimisticMode) {
-                clearOptimistic();
-                return confirmed;
-            }
-            if (pending) sawPending = true;
-            if (now >= optimisticUntil || (sawPending && !pending)) {
-                clearOptimistic();
-                return confirmed;
-            }
-            return optimisticMode;
+        int displayMode(int confirmed, HubBundles.State snapshot) {
+            if (noiseRequest != null && noiseRequest.command().matches(snapshot)) return noiseRequest.selection().getMode();
+            return snapshot.pendingValues.getOrDefault(ControlCommands.MODE, confirmed);
         }
 
         void arrange(ViewGroup card, boolean boundDevice) {
@@ -306,8 +249,10 @@ final class NativeControlPanelAdapter {
         }
     }
 
-    private NativeControlPanelAdapter(ClassLoader loader, SharedPreferences preferences) throws Exception {
+    private NativeControlPanelAdapter(ClassLoader loader, HubReader preferences, NativeSpatialControlAdapter spatialControls)
+            throws Exception {
         this.preferences = preferences;
+        this.spatialControls = spatialControls;
         detailType = Class.forName("com.miui.circulateplus.world.headset.HeadSetsDetail", false, loader);
         cardType = Class.forName("com.miui.circulate.world.headset.ui.HeadsetSelectCardView", false, loader);
         nativeItems = onlyField(cardType, List.class, false);
@@ -424,8 +369,9 @@ final class NativeControlPanelAdapter {
         return result;
     }
 
-    static void install(XposedModule module, ClassLoader loader, SharedPreferences preferences) throws Exception {
-        NativeControlPanelAdapter adapter = new NativeControlPanelAdapter(loader, preferences);
+    static void install(XposedModule module, ClassLoader loader, HubReader preferences,
+            NativeSpatialControlAdapter spatialControls) throws Exception {
+        NativeControlPanelAdapter adapter = new NativeControlPanelAdapter(loader, preferences, spatialControls);
         ReloadLifecycle.add(adapter::close);
         ReloadLifecycle.rejectWhile(() -> adapter.pendingCommands.get() != 0);
         module.hook(adapter.artwork).intercept(chain -> {
@@ -471,8 +417,7 @@ final class NativeControlPanelAdapter {
                     View detail = panel.detail.get();
                     int confirmed = detail == null ? 0 : adapter.confirmedMode(detail);
                     if (confirmed >= 1 && confirmed <= 4) {
-                        int displayMode = panel.resolveDisplayMode(confirmed,
-                            adapter.preferences.getBoolean("panel_anc_pending", false), SystemClock.elapsedRealtime());
+                        int displayMode = panel.displayMode(confirmed, adapter.preferences.state());
                         if (panel.lastMode == displayMode) return null;
                         return chain.proceed(new Object[] {index(displayMode)});
                     }
@@ -486,25 +431,29 @@ final class NativeControlPanelAdapter {
             if (!adapter.active()) return chain.proceed();
             try {
                 View detail = (View) adapter.sectionOwner.get(chain.getThisObject());
-                int confirmed = adapter.confirmedMode(detail);
-                if (confirmed != 0) {
-                    Panel panel = adapter.panelForDetail(detail);
-                    if (panel != null && chain.getArg(0) instanceof Integer rawMode) {
-                        int requested = aacpFromNative(rawMode);
-                        if (requested >= 1 && requested <= 4 && requested != confirmed) {
-                            panel.startOptimistic(requested, adapter.preferences.getBoolean("panel_anc_pending", false));
-                            adapter.scheduleOptimisticCheck();
-                        }
-                    }
-                    // Both provider updates and optimistic click callbacks enter here.
-                    // Native unknown-mode handling hides and rebuilds the section for
-                    // adaptive; update its state in place instead.
+                if (adapter.confirmedMode(detail) != 0) {
+                    // Native unknown-mode handling rebuilds the section for adaptive.
                     adapter.refresh(detail);
                     return null;
                 }
             }
             catch (ReflectiveOperationException | RuntimeException error) {
                 DiagnosticLog.w("HyperPods-X", "Native adaptive panel adapter unavailable", error);
+            }
+            return chain.proceed();
+        });
+        module.hook(adapter.itemType.getMethod("performClick")).intercept(chain -> {
+            if (!adapter.active() || !adapter.itemType.isInstance(chain.getThisObject())) return chain.proceed();
+            View item = (View) chain.getThisObject();
+            if (!(item.getParent() instanceof ViewGroup card)) return chain.proceed();
+            Panel panel = adapter.panels.get(card);
+            if (panel == null || !adapter.fresh(panel.address)) return chain.proceed();
+            for (int i = 0; i < 3; i++) {
+                if (panel.nativeOrder.get(i).get() == item) {
+                    adapter.requestNoise(card, panel, item, noiseMode(i));
+                    item.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
+                    return true;
+                }
             }
             return chain.proceed();
         });
@@ -515,7 +464,8 @@ final class NativeControlPanelAdapter {
                 Object info = adapter.deviceInfo.invoke(detail);
                 String target = info == null ? null : (String) adapter.address.get(info);
                 if (adapter.cardTarget(detail.getContext(), target) && chain.getArg(0) instanceof Integer status) {
-                    adapter.applyThreeStateSpatial(detail, status);
+                    int preview = adapter.spatialPreview(target);
+                    adapter.applyThreeStateSpatial(detail, preview >= 0 ? preview : status);
                     return null;
                 }
                 adapter.arrangeSpatialSectionOrder(detail, false);
@@ -567,31 +517,27 @@ final class NativeControlPanelAdapter {
                 "native_connected".equals(key) || "panel_readback_until".equals(key) ||
                 "panel_audio_route".equals(key) || "panel_model".equals(key) ||
                 "address".equals(key) || key.startsWith("panel_spatial_")) {
+                synchronizeQuickToggles();
                 scheduleSynchronize();
             }
         };
         preferences.registerOnSharedPreferenceChangeListener(listener);
     }
 
-    private final Runnable optimisticCheck = this::synchronizePanels;
-
     private synchronized void scheduleSynchronize() {
-        if (!active()) return;
-        main.removeCallbacks(synchronize);
-        main.postDelayed(synchronize, 50);
+        if (active() && !main.hasCallbacks(synchronize)) main.post(synchronize);
     }
 
-    private synchronized void scheduleOptimisticCheck() {
-        if (!active()) return;
-        main.removeCallbacks(optimisticCheck);
-        main.postDelayed(optimisticCheck, OPTIMISTIC_TIMEOUT_CHECK_MS);
-    }
-
-    private Panel panelForDetail(View detail) {
-        if (detail == null) return null;
-        int cardId = detail.getResources().getIdentifier("anc_select_card", "id", detail.getContext().getPackageName());
-        View view = cardId == 0 ? null : detail.findViewById(cardId);
-        return view instanceof ViewGroup card ? panels.get(card) : null;
+    private void synchronizeQuickToggles() {
+        HubBundles.State snapshot = preferences.state();
+        synchronized (compactDetails) {
+            for (CompactState state : compactDetails.values()) {
+                LinearLayout row = state.quickRow.get();
+                if (row == null || !row.isAttachedToWindow()) continue;
+                updateQuickToggle(state, state.conversation, snapshot);
+                updateQuickToggle(state, state.personalized, snapshot);
+            }
+        }
     }
 
     private void synchronizePanels() {
@@ -687,9 +633,15 @@ final class NativeControlPanelAdapter {
     }
 
     private int currentSpatialState(String target) {
+        int preview = spatialPreview(target);
+        if (preview >= 0) return preview;
         if (!freshTarget(target) || !preferences.getBoolean("panel_spatial_available", false)) return -1;
         return preferences.getInt("panel_spatial_mode",
             preferences.getBoolean("panel_spatial_enabled", false) ? 1 : 0);
+    }
+
+    private int spatialPreview(String target) {
+        return spatialControls == null ? -1 : spatialControls.previewMode(target);
     }
 
     private void arrangeSpatialSectionOrder(View detail, boolean spatialAboveAnc) {
@@ -783,13 +735,13 @@ final class NativeControlPanelAdapter {
         if (!(view instanceof ViewGroup card) || !cardType.isInstance(card) || title == null) return;
         boolean chromeChanged = applyCompactPanelChrome(detail, isTarget);
         boolean volumeChanged = applyCompactVolume(detail, title, isTarget);
-        boolean quickChanged = applyQuickActionRow(detail, title, isTarget);
+        boolean quickChanged = applyQuickActionRow(detail, title, isTarget ? detailTarget : null);
         int mode = confirmedMode(detail);
         Panel panel = panels.get(card);
         if (mode == 0) {
             boolean spatialChanged = !isTarget && matchSpatialHeightToAnc(detail, card, false);
             if (panel != null) {
-                panel.clearOptimistic();
+                panel.noiseRequest = null;
                 panel.clearAdaptiveOptimistic();
                 panel.lastSubmittedAdaptive = -1;
                 panel.queuedAdaptive = -1;
@@ -831,7 +783,7 @@ final class NativeControlPanelAdapter {
             panel = new Panel(detail, adaptive, target, card);
             panels.put(card, panel);
             Panel endpoint = panel;
-            adaptive.setOnClickListener(clicked -> requestAdaptive(endpoint, clicked));
+            adaptive.setOnClickListener(clicked -> requestNoise(card, endpoint, clicked, 4));
         }
         View adaptive = panel.adaptive.get();
         if (adaptive == null || card.getChildCount() != 4 || adaptive.getParent() != card) return;
@@ -839,11 +791,12 @@ final class NativeControlPanelAdapter {
         adaptive.setVisibility(View.VISIBLE);
         panel.arrange(card, true);
         boolean spatialChanged = matchSpatialHeightToAnc(detail, card, isTarget);
-        boolean pending = preferences.getBoolean("panel_anc_pending", false);
+        HubBundles.State snapshot = preferences.state();
+        settleNoiseRequest(detail, panel, mode, snapshot);
+        boolean pending = snapshot.control.ancPending || panel.noiseRequest != null;
         long now = SystemClock.elapsedRealtime();
-        int displayMode = panel.resolveDisplayMode(mode, pending, now);
-        boolean enabled = preferences.getBoolean("native_connected", false) &&
-            preferences.getLong("panel_readback_until", 0) == 0;
+        int displayMode = panel.displayMode(mode, snapshot);
+        boolean enabled = snapshot.presentationAlive(now);
         for (int i = 0; i < card.getChildCount(); i++) {
             View item = card.getChildAt(i);
             if (item.isEnabled() != enabled) item.setEnabled(enabled);
@@ -851,7 +804,8 @@ final class NativeControlPanelAdapter {
         boolean adaptiveAvailable = preferences.getBoolean("panel_adaptive_available", false);
         int reportedAdaptive = preferences.getInt("panel_adaptive", -1);
         boolean showSlider = adaptiveAvailable && reportedAdaptive >= 0 && reportedAdaptive <= 100;
-        boolean sliderEnabled = enabled && !pending && mode == 4 && displayMode == 4 && adaptiveAvailable;
+        boolean sliderEnabled = snapshot.controlAlive() && snapshot.control.refreshUntil == 0 &&
+            !pending && mode == 4 && displayMode == 4 && adaptiveAvailable;
         boolean sliderVisibilityChanged = false;
         if (showSlider) {
             ensureAncFusedGroup(panel, detail, card, title);
@@ -882,12 +836,7 @@ final class NativeControlPanelAdapter {
                 }
             }
         }
-        Object section = ancSection.get(detail);
-        if (section != null && currentNativeMode != null) currentNativeMode.setInt(section, switch (displayMode) { case 1 -> 2; case 2 -> 0; case 3 -> 1; default -> -1; });
-        if (panel.lastMode != displayMode) {
-            selectItem.invoke(card, index(displayMode));
-            panel.lastMode = displayMode;
-        }
+        applyNoiseSelection(detail, card, panel, displayMode);
         if (layoutChanged) {
             card.setVisibility(View.VISIBLE);
             title.setVisibility(View.VISIBLE);
@@ -895,6 +844,17 @@ final class NativeControlPanelAdapter {
         }
         if (layoutChanged || sliderVisibilityChanged || chromeChanged || volumeChanged || quickChanged || spatialChanged) {
             scheduleUpdateHeight(detail);
+        }
+    }
+
+    private void applyNoiseSelection(View detail, ViewGroup card, Panel panel, int mode) throws ReflectiveOperationException {
+        Object section = ancSection.get(detail);
+        if (section != null && currentNativeMode != null) {
+            currentNativeMode.setInt(section, switch (mode) { case 1 -> 2; case 2 -> 0; case 3 -> 1; default -> -1; });
+        }
+        if (panel.lastMode != mode) {
+            selectItem.invoke(card, index(mode));
+            panel.lastMode = mode;
         }
     }
 
@@ -1183,7 +1143,7 @@ final class NativeControlPanelAdapter {
         }
     }
 
-    private boolean applyQuickActionRow(View detail, View ancTitleView, boolean compact) {
+    private boolean applyQuickActionRow(View detail, View ancTitleView, String target) {
         String pkg = detail.getContext().getPackageName();
         int audioRingId = detail.getResources().getIdentifier("audio_ring_card", "id", pkg);
         int miAudioRingId = detail.getResources().getIdentifier("mi_audio_ring_card", "id", pkg);
@@ -1194,7 +1154,7 @@ final class NativeControlPanelAdapter {
         View moreSettings = moreSettingsId == 0 ? null : detail.findViewById(moreSettingsId);
         View volumeBar = volumeBarId == 0 ? null : detail.findViewById(volumeBarId);
         CompactState state = compactDetails.get(detail);
-        if (compact) {
+        if (target != null) {
             if (state == null) {
                 state = new CompactState();
                 compactDetails.put(detail, state);
@@ -1256,7 +1216,8 @@ final class NativeControlPanelAdapter {
                 }
             }
 
-            updateQuickActionTiles(detail, state, audioRing, miAudioRing);
+            state.quickAddress = target;
+            updateQuickActionTiles(state, audioRing, miAudioRing);
             state.quickApplied = true;
             return changed;
         }
@@ -1267,19 +1228,10 @@ final class NativeControlPanelAdapter {
         }
         state.quickRow.clear();
         state.findTile.clear();
-        state.convTile.clear();
-        state.persTile.clear();
         state.settingsTile.clear();
-        state.findIcon.clear();
-        state.convIcon.clear();
-        state.persIcon.clear();
-        state.settingsIcon.clear();
-        state.findLabel.clear();
-        state.convLabel.clear();
-        state.persLabel.clear();
-        state.settingsLabel.clear();
-        state.clearQuickOptimistic(true);
-        state.clearQuickOptimistic(false);
+        state.conversation.clear();
+        state.personalized.clear();
+        state.quickAddress = null;
         if (audioRing != null) audioRing.setVisibility(state.origAudioRingVis);
         if (miAudioRing != null) miAudioRing.setVisibility(state.origMiAudioRingVis);
         if (moreSettings != null) moreSettings.setVisibility(state.origMoreSettingsVis);
@@ -1298,13 +1250,13 @@ final class NativeControlPanelAdapter {
 
         int gap = Math.round(8f * density);
         Typeface typeface = Typeface.create("mipro-medium", Typeface.NORMAL);
-        LinearLayout find = createQuickTile(context, density, gap, false,
+        NativeQuickActionTile find = new NativeQuickActionTile(context, density, gap,
             NativeQuickActionIconView.Kind.FIND, R.string.hook_quick_find, typeface);
-        LinearLayout conv = createQuickTile(context, density, gap, false,
+        NativeQuickActionTile conv = new NativeQuickActionTile(context, density, gap,
             NativeQuickActionIconView.Kind.CONVERSATION, R.string.hook_quick_conversation, typeface);
-        LinearLayout pers = createQuickTile(context, density, gap, false,
+        NativeQuickActionTile pers = new NativeQuickActionTile(context, density, gap,
             NativeQuickActionIconView.Kind.PERSONALIZED, R.string.hook_quick_personalized, typeface);
-        LinearLayout settings = createQuickTile(context, density, gap, true,
+        NativeQuickActionTile settings = new NativeQuickActionTile(context, density, 0,
             NativeQuickActionIconView.Kind.SETTINGS, R.string.hook_quick_settings, typeface);
 
         row.addView(find);
@@ -1316,14 +1268,8 @@ final class NativeControlPanelAdapter {
             performHaptic(clicked);
             triggerNativeRingCard(detail, state);
         });
-        conv.setOnClickListener(clicked -> {
-            performHaptic(clicked);
-            requestQuickToggle(detail, state, true);
-        });
-        pers.setOnClickListener(clicked -> {
-            performHaptic(clicked);
-            requestQuickToggle(detail, state, false);
-        });
+        conv.setOnClickListener(clicked -> requestQuickToggle(detail, state, state.conversation, clicked));
+        pers.setOnClickListener(clicked -> requestQuickToggle(detail, state, state.personalized, clicked));
         settings.setOnClickListener(clicked -> {
             performHaptic(clicked);
             triggerSettings(detail);
@@ -1331,105 +1277,43 @@ final class NativeControlPanelAdapter {
 
         state.quickRow = new WeakReference<>(row);
         state.findTile = new WeakReference<>(find);
-        state.convTile = new WeakReference<>(conv);
-        state.persTile = new WeakReference<>(pers);
+        state.conversation.tile = new WeakReference<>(conv);
+        state.personalized.tile = new WeakReference<>(pers);
         state.settingsTile = new WeakReference<>(settings);
-        state.findIcon = new WeakReference<>((NativeQuickActionIconView) find.getChildAt(0));
-        state.convIcon = new WeakReference<>((NativeQuickActionIconView) conv.getChildAt(0));
-        state.persIcon = new WeakReference<>((NativeQuickActionIconView) pers.getChildAt(0));
-        state.settingsIcon = new WeakReference<>((NativeQuickActionIconView) settings.getChildAt(0));
-        state.findLabel = new WeakReference<>((TextView) find.getChildAt(1));
-        state.convLabel = new WeakReference<>((TextView) conv.getChildAt(1));
-        state.persLabel = new WeakReference<>((TextView) pers.getChildAt(1));
-        state.settingsLabel = new WeakReference<>((TextView) settings.getChildAt(1));
         return row;
     }
 
-    private static LinearLayout createQuickTile(Context context, float density, int gap, boolean last,
-            NativeQuickActionIconView.Kind iconKind, int labelRes, Typeface typeface) {
-        LinearLayout tile = new LinearLayout(context);
-        tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setGravity(Gravity.CENTER);
-        tile.setClickable(true);
-        tile.setFocusable(true);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Math.round(64f * density), 1f);
-        if (!last) lp.setMarginEnd(gap);
-        tile.setLayoutParams(lp);
-        int padH = Math.round(4f * density);
-        tile.setPadding(padH, 0, padH, 0);
-        tile.setBackground(createQuickTileBackground(density, false));
-
-        NativeQuickActionIconView icon = new NativeQuickActionIconView(context, iconKind);
-        int iconSize = Math.round(22f * density);
-        tile.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
-
-        TextView label = new TextView(context);
-        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        labelLp.topMargin = Math.round(5f * density);
-        label.setLayoutParams(labelLp);
-        label.setGravity(Gravity.CENTER);
-        label.setText(HookStrings.get(context, labelRes));
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        label.setSingleLine(true);
-        label.setEllipsize(TextUtils.TruncateAt.END);
-        label.setTypeface(typeface);
-        label.setTextColor(0xCCFFFFFF);
-        tile.addView(label);
-
-        return tile;
-    }
-
-    private static GradientDrawable createQuickTileBackground(float density, boolean active) {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setColor(active ? 0xEBFFFFFF : 0x14FFFFFF);
-        bg.setCornerRadius(18f * density);
-        return bg;
-    }
-
-    private void updateQuickActionTiles(View detail, CompactState state, View audioRing, View miAudioRing) {
-        float density = detail.getResources().getDisplayMetrics().density;
-        long now = SystemClock.elapsedRealtime();
-        boolean connected = preferences.getBoolean("native_connected", false)
-            && preferences.getLong("panel_readback_until", 0) == 0;
-
+    private void updateQuickActionTiles(CompactState state, View audioRing, View miAudioRing) {
         boolean findAvailable = findClickableTarget(miAudioRing) != null || findClickableTarget(audioRing) != null;
-        applyTileVisual(state.findTile.get(), state.findIcon.get(), state.findLabel.get(), density, findAvailable, false);
+        NativeQuickActionTile find = state.findTile.get();
+        if (find != null) find.setVisualState(findAvailable, findAvailable, false);
 
-        boolean convAvailable = preferences.getBoolean("panel_conversation_available", false);
-        boolean convPending = preferences.getBoolean("panel_conversation_pending", false);
-        int convConfirmed = preferences.getInt("panel_conversation", 0);
-        int convDisplay = convAvailable
-            ? state.resolveQuickToggle(true, convConfirmed, convPending, now) : 0;
-        if (!convAvailable) state.clearQuickOptimistic(true);
-        applyTileVisual(state.convTile.get(), state.convIcon.get(), state.convLabel.get(), density,
-            connected && convAvailable && !convPending, convDisplay == 1);
+        HubBundles.State snapshot = preferences.state();
+        updateQuickToggle(state, state.conversation, snapshot);
+        updateQuickToggle(state, state.personalized, snapshot);
 
-        boolean persAvailable = preferences.getBoolean("panel_personalized_available", false);
-        boolean persPending = preferences.getBoolean("panel_personalized_pending", false);
-        int persConfirmed = preferences.getInt("panel_personalized", 0);
-        int persDisplay = persAvailable
-            ? state.resolveQuickToggle(false, persConfirmed, persPending, now) : 0;
-        if (!persAvailable) state.clearQuickOptimistic(false);
-        applyTileVisual(state.persTile.get(), state.persIcon.get(), state.persLabel.get(), density,
-            connected && persAvailable && !persPending, persDisplay == 1);
-
-        String bound = preferences.getString("address", "");
-        boolean settingsAvailable = !TextUtils.isEmpty(bound);
-        applyTileVisual(state.settingsTile.get(), state.settingsIcon.get(), state.settingsLabel.get(),
-            density, settingsAvailable, false);
+        NativeQuickActionTile settings = state.settingsTile.get();
+        boolean settingsAvailable = !snapshot.address.isEmpty();
+        if (settings != null) settings.setVisualState(settingsAvailable, settingsAvailable, false);
     }
 
-    private static void applyTileVisual(LinearLayout tile, NativeQuickActionIconView icon, TextView label,
-            float density, boolean enabled, boolean active) {
+    private static void updateQuickToggle(CompactState state, QuickToggle toggle, HubBundles.State snapshot) {
+        NativeQuickActionTile tile = toggle.tile.get();
         if (tile == null) return;
-        tile.setEnabled(enabled);
-        tile.setAlpha(enabled ? 1f : 0.4f);
-        tile.setBackground(createQuickTileBackground(density, active));
-        int tint = active ? 0xFF0D84FF : 0xCCFFFFFF;
-        if (icon != null) icon.setIconColor(tint);
-        if (label != null) label.setTextColor(tint);
+        int confirmed = snapshot.control.control(toggle.controlId, 0);
+        int pending = snapshot.pendingValues.getOrDefault(toggle.controlId, 0);
+        boolean available = snapshot.address.equalsIgnoreCase(state.quickAddress)
+            && snapshot.presentationAlive(SystemClock.elapsedRealtime()) && (confirmed == 1 || confirmed == 2);
+        boolean ready = available && snapshot.controlAlive() && snapshot.control.refreshUntil == 0;
+
+        QuickToggleRequest preview = toggle.preview;
+        // The local preview bridges submission. The hub's pending value takes over during readback.
+        if (preview != null && (!ready || pending != 0 || confirmed == preview.value() || !preview.matches(snapshot))) {
+            toggle.preview = null;
+            preview = null;
+        }
+        int displayed = preview != null ? preview.value() : pending != 0 ? pending : confirmed;
+        tile.setVisualState(available, ready && pending == 0 && preview == null, available && displayed == 1);
     }
 
     private void triggerNativeRingCard(View detail, CompactState state) {
@@ -1474,69 +1358,62 @@ final class NativeControlPanelAdapter {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
-    private void requestQuickToggle(View detail, CompactState state, boolean conversation) {
+    private void requestQuickToggle(View detail, CompactState state, QuickToggle toggle, View clicked) {
         if (!active()) return;
         try {
             Object info = deviceInfo.invoke(detail);
-            String detailTarget = info == null ? null : (String) address.get(info);
-            long now = SystemClock.elapsedRealtime();
-            String availableKey = conversation ? "panel_conversation_available" : "panel_personalized_available";
-            String pendingKey = conversation ? "panel_conversation_pending" : "panel_personalized_pending";
-            String valueKey = conversation ? "panel_conversation" : "panel_personalized";
-            String commandKey = conversation ? "hyperpods_conversation" : "hyperpods_personalized";
-            if (!freshTarget(detailTarget) || !preferences.getBoolean("native_connected", false) ||
-                preferences.getLong("panel_readback_until", 0) != 0 ||
-                !preferences.getBoolean(availableKey, false) ||
-                preferences.getBoolean(pendingKey, false) ||
-                now - state.lastQuickRequest < 300) {
-                return;
-            }
-            int confirmed = preferences.getInt(valueKey, 0);
-            if (confirmed != 1 && confirmed != 2) return;
-            int nextValue = confirmed == 1 ? 2 : 1;
-            state.lastQuickRequest = now;
-            state.startQuickOptimistic(conversation, nextValue, false);
-            refresh(detail);
-            scheduleOptimisticCheck();
+            String target = info == null ? null : (String) address.get(info);
+            if (!freshTarget(target) || !target.equalsIgnoreCase(state.quickAddress) || clicked != toggle.tile.get()) return;
+            HubBundles.State snapshot = preferences.state();
+            updateQuickToggle(state, toggle, snapshot);
+            if (!clicked.isEnabled()) return;
 
-            String target = preferences.getString("address", "");
+            int confirmed = snapshot.control.control(toggle.controlId, 0);
             Context context = detail.getContext().getApplicationContext();
+            QuickToggleRequest preview = new QuickToggleRequest(target, snapshot.started, snapshot.sessionGeneration,
+                confirmed == 1 ? 2 : 1);
+            toggle.preview = preview;
+            updateQuickToggle(state, toggle, snapshot);
             pendingCommands.incrementAndGet();
             try {
                 commands.execute(() -> {
                     boolean accepted = false;
                     try {
-                        if (!freshTarget(target) || preferences.getBoolean(pendingKey, false)) return;
+                        HubBundles.State current = preferences.state();
+                        if (!preview.matches(current) || !freshTarget(target) || !current.controlAlive()
+                            || current.control.refreshUntil != 0 || current.pendingValues.containsKey(toggle.controlId)) return;
                         BluetoothManager manager = context.getSystemService(BluetoothManager.class);
                         if (manager == null || manager.getAdapter() == null) return;
                         Bundle request = new Bundle();
-                        request.putString("extra_key", commandKey);
-                        request.putString("extra_value", nextValue == 1 ? "01" : "02");
+                        request.putString("extra_key", toggle.commandKey);
+                        request.putString("extra_value", preview.value() == 1 ? "01" : "02");
                         request.putParcelable(BluetoothDevice.EXTRA_DEVICE, manager.getAdapter().getRemoteDevice(target));
                         Bundle result = context.getContentResolver().call(REPOSITORY, "airpodsRepository", "send_command", request);
                         accepted = result != null && result.getInt("extra_command_state", 0) == 1;
-                        if (!accepted) DiagnosticLog.w("HyperPods-X", "Native quick toggle request was not accepted: " + commandKey);
+                        if (!accepted) DiagnosticLog.w("HyperPods-X", "Native quick toggle request was not accepted: " + toggle.commandKey);
                     } catch (RuntimeException error) {
                         DiagnosticLog.w("HyperPods-X", "Native quick toggle request unavailable", error);
                     } finally {
                         pendingCommands.decrementAndGet();
-                        if (!accepted && active()) {
-                            main.post(() -> {
-                                state.clearQuickOptimistic(conversation);
-                                synchronizePanels();
-                            });
-                        }
+                        main.postDelayed(() -> finishQuickPreview(state, toggle, preview),
+                            accepted ? OPTIMISTIC_TIMEOUT_CHECK_MS : 0);
                     }
                 });
             } catch (RuntimeException error) {
                 pendingCommands.decrementAndGet();
-                state.clearQuickOptimistic(conversation);
-                synchronizePanels();
+                finishQuickPreview(state, toggle, preview);
                 throw error;
             }
+            performHaptic(clicked);
         } catch (ReflectiveOperationException | RuntimeException error) {
             DiagnosticLog.w("HyperPods-X", "Native quick toggle control unavailable", error);
         }
+    }
+
+    private void finishQuickPreview(CompactState state, QuickToggle toggle, QuickToggleRequest preview) {
+        if (!active() || toggle.preview != preview) return;
+        toggle.preview = null;
+        updateQuickToggle(state, toggle, preferences.state());
     }
 
     private static void setRelativeBelowAnchor(View view, boolean below, int anchorId) {
@@ -1759,7 +1636,7 @@ final class NativeControlPanelAdapter {
     }
 
     private void onAdaptiveSliderChanged(Panel panel, NativeAdaptiveSliderView slider, int value, boolean released) {
-        if (!active()) return;
+        if (!active() || panel.noiseRequest != null) return;
         View detail = panel.detail.get();
         if (detail == null) return;
         panel.startAdaptiveOptimistic(value);
@@ -1790,7 +1667,7 @@ final class NativeControlPanelAdapter {
     }
 
     private void flushAdaptive(Panel panel, NativeAdaptiveSliderView slider) {
-        if (!active()) return;
+        if (!active() || panel.noiseRequest != null) return;
         int value = panel.queuedAdaptive;
         if (value < 0 || value > 100 || value == panel.lastSubmittedAdaptive) return;
         try {
@@ -1858,54 +1735,73 @@ final class NativeControlPanelAdapter {
         clicked.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
     }
 
-    private void requestAdaptive(Panel panel, View clicked) {
-        if (!active()) return;
+    private void requestNoise(ViewGroup card, Panel panel, View clicked, int mode) {
+        if (!active() || !ReloadLifecycle.canStartOperation() || !clicked.isEnabled()) return;
         try {
             View detail = panel.detail.get();
-            long now = SystemClock.elapsedRealtime();
-            if (detail == null || confirmedMode(detail) == 0 || !fresh(panel.address) ||
-                preferences.getInt("panel_anc", 0) == 4 || preferences.getBoolean("panel_anc_pending", false) ||
-                now - panel.lastRequest < 300) return;
-            panel.lastRequest = now;
+            if (detail == null || !fresh(panel.address)) return;
+            HubBundles.State snapshot = preferences.state();
+            int confirmed = snapshot.control.control(ControlCommands.MODE, 0);
+            if (!snapshot.address.equalsIgnoreCase(panel.address) || confirmed == 0 || mode == confirmed ||
+                    snapshot.control.ancPending || panel.noiseRequest != null) return;
+            if (mode == 1 && snapshot.control.control(ControlCommands.OFF_MODE_OPTION, 0) == 2) return;
+
             performHaptic(clicked);
-            panel.startOptimistic(4, false);
-            refresh(detail);
-            scheduleOptimisticCheck();
-            String target = panel.address;
-            Context context = clicked.getContext().getApplicationContext();
-            pendingCommands.incrementAndGet();
-            try { commands.execute(() -> {
+            NoiseRequest request = new NoiseRequest(new NativePanelCommand(snapshot), new NoiseModeSelection(mode));
+            panel.noiseRequest = request;
+            submitNoise(detail, panel, request);
+            applyNoiseSelection(detail, card, panel, panel.displayMode(confirmed, snapshot));
+            scheduleSynchronize();
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            DiagnosticLog.w("HyperPods-X", "Native noise control unavailable", error);
+        }
+    }
+
+    private void settleNoiseRequest(View detail, Panel panel, int confirmed, HubBundles.State snapshot) {
+        NoiseRequest request = panel.noiseRequest;
+        if (request == null) return;
+        if (!request.command().matches(snapshot)) {
+            panel.noiseRequest = null;
+            return;
+        }
+        int pending = snapshot.pendingValues.getOrDefault(ControlCommands.MODE, 0);
+        switch (request.selection().observe(confirmed, pending, snapshot.control.refreshUntil != 0)) {
+            case WAIT -> { }
+            case FINISH -> panel.noiseRequest = null;
+            case RESEND -> submitNoise(detail, panel, request);
+        }
+    }
+
+    private void submitNoise(View detail, Panel panel, NoiseRequest request) {
+        Context context = detail.getContext().getApplicationContext();
+        pendingCommands.incrementAndGet();
+        try {
+            noiseCommands.execute(() -> {
                 boolean accepted = false;
                 try {
-                    if (!fresh(target) || preferences.getBoolean("panel_anc_pending", false)) return;
                     BluetoothManager manager = context.getSystemService(BluetoothManager.class);
                     if (manager == null || manager.getAdapter() == null) return;
-                    Bundle request = new Bundle();
-                    request.putString("extra_key", "air_anc");
-                    request.putString("extra_value", "04");
-                    request.putParcelable(BluetoothDevice.EXTRA_DEVICE, manager.getAdapter().getRemoteDevice(target));
-                    Bundle result = context.getContentResolver().call(REPOSITORY, "airpodsRepository", "send_command", request);
-                    accepted = result != null && result.getInt("extra_command_state", 0) == 1;
-                    if (!accepted) DiagnosticLog.w("HyperPods-X", "Native adaptive request was not accepted");
+                    BluetoothDevice device = manager.getAdapter().getRemoteDevice(request.command().address());
+                    accepted = request.command().send(context, preferences, device, "air_anc", request.selection().getMode(), true);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
                 } catch (RuntimeException error) {
-                    DiagnosticLog.w("HyperPods-X", "Native adaptive request unavailable", error);
+                    DiagnosticLog.w("HyperPods-X", "Native noise request unavailable", error);
                 } finally {
+                    boolean sent = accepted;
+                    main.post(() -> {
+                        if (!active() || panel.noiseRequest != request) return;
+                        if (sent) request.selection().accepted();
+                        else panel.noiseRequest = null;
+                        preferences.changed();
+                    });
                     pendingCommands.decrementAndGet();
-                    if (!accepted && active()) {
-                        main.post(() -> {
-                            panel.clearOptimistic();
-                            synchronizePanels();
-                        });
-                    }
                 }
-            }); } catch (RuntimeException error) {
-                pendingCommands.decrementAndGet();
-                panel.clearOptimistic();
-                synchronizePanels();
-                throw error;
-            }
-        } catch (ReflectiveOperationException | RuntimeException error) {
-            DiagnosticLog.w("HyperPods-X", "Native adaptive control unavailable", error);
+            });
+        } catch (RuntimeException error) {
+            pendingCommands.decrementAndGet();
+            panel.noiseRequest = null;
+            DiagnosticLog.w("HyperPods-X", "Could not schedule native noise command", error);
         }
     }
 
@@ -1913,8 +1809,8 @@ final class NativeControlPanelAdapter {
         return switch (mode) { case 1 -> 2; case 2 -> 1; case 3 -> 0; default -> 3; };
     }
 
-    private static int aacpFromNative(int nativeMode) {
-        return switch (nativeMode) { case 0 -> 2; case 1 -> 3; case 2 -> 1; case 3 -> 4; default -> 0; };
+    private static int noiseMode(int index) {
+        return switch (index) { case 0 -> 3; case 1 -> 2; default -> 1; };
     }
 
     private boolean active() { return !closed && ReloadLifecycle.isActive(); }
@@ -1981,6 +1877,7 @@ final class NativeControlPanelAdapter {
         listener = null;
         main.removeCallbacksAndMessages(null);
         commands.shutdownNow();
+        noiseCommands.shutdownNow();
         try {
             if (!commands.awaitTermination(1000, TimeUnit.MILLISECONDS))
                 throw new IllegalStateException("Native control worker did not stop");
@@ -2039,7 +1936,7 @@ final class NativeControlPanelAdapter {
         for (View detail : compacted) {
             applyCompactPanelChrome(detail, false);
             applyCompactVolume(detail, null, false);
-            applyQuickActionRow(detail, null, false);
+            applyQuickActionRow(detail, null, null);
             int cardId = detail.getResources().getIdentifier("anc_select_card", "id", detail.getContext().getPackageName());
             View ancView = cardId == 0 ? null : detail.findViewById(cardId);
             if (ancView instanceof ViewGroup ancCard) {

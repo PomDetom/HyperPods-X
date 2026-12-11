@@ -25,6 +25,8 @@ data class Quaternion(val x:Double,val y:Double,val z:Double,val w:Double) {
 }
 
 object MotionCodec {
+    const val OWNERSHIP_CONTROL = 0x06
+
     /** SensorDataWX field 4 requests the firmware's actual service descriptors. */
     fun descriptorRequest(sequence:Int=256):ByteArray = envelope(byteArrayOf(8)+varint(sequence)+byteArrayOf(0x22,0))
     private fun varint(value:Int):ByteArray {
@@ -137,6 +139,31 @@ object MotionCodec {
         }
         return null
     }
+}
+
+/** Tracks replies across descriptor queries within one motion operation. */
+class MotionServiceDiscovery {
+    private val knownServices = linkedSetOf<Int>()
+    private val currentServices = linkedSetOf<Int>()
+    var query = 0
+        private set
+
+    fun beginQuery() {
+        query++
+        currentServices.clear()
+    }
+
+    fun record(receivedInQuery: Int, services: List<MotionCodec.SensorService>) {
+        for (service in services) {
+            if (!service.name.equals("devmotion6", ignoreCase = true)) continue
+            knownServices.add(service.id)
+            if (receivedInQuery > 0 && receivedInQuery == query) currentServices.add(service.id)
+        }
+    }
+
+    fun hasReply(): Boolean = currentServices.isNotEmpty()
+
+    fun candidates(): List<Int> = (currentServices + knownServices).toList().ifEmpty { listOf(16, 14, 6) }
 }
 
 /** Learns three sensor axes from deliberate right / up / right-tilt head movements. */

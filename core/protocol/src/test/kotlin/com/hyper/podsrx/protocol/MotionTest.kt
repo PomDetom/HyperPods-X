@@ -111,4 +111,35 @@ class MotionTest {
             assertFailsWith<IllegalArgumentException>{MotionCodec.subscription(id,1,10)}
         }
     }
+
+    @Test fun motionDiscoveryWaitsForTheCurrentQueryAndPrefersItsService() {
+        val discovery = MotionServiceDiscovery()
+        val initialService = MotionCodec.SensorService(15, "devmotion6", 191, true)
+        val ownedService = MotionCodec.SensorService(14, "DevMotion6", 191, true)
+        discovery.beginQuery()
+        val firstQuery = discovery.query
+        discovery.record(firstQuery, listOf(initialService))
+        assertTrue(discovery.hasReply())
+
+        discovery.beginQuery()
+        discovery.record(firstQuery, listOf(initialService))
+        assertFalse(discovery.hasReply())
+        assertEquals(listOf(15), discovery.candidates())
+
+        discovery.record(discovery.query, listOf(ownedService))
+        assertTrue(discovery.hasReply())
+        assertEquals(listOf(14, 15), discovery.candidates())
+    }
+
+    @Test fun unrelatedAndUnsolicitedDescriptorsDoNotFinishTheCurrentQuery() {
+        val discovery = MotionServiceDiscovery()
+        discovery.beginQuery()
+        discovery.record(discovery.query, listOf(MotionCodec.SensorService(2, "proximity", 32, false)))
+        assertFalse(discovery.hasReply())
+        assertEquals(listOf(16, 14, 6), discovery.candidates())
+
+        discovery.record(0, listOf(MotionCodec.SensorService(15, "devmotion6", 191, true)))
+        assertFalse(discovery.hasReply())
+        assertEquals(listOf(15), discovery.candidates())
+    }
 }

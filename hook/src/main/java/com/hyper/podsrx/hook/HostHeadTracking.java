@@ -8,17 +8,16 @@ import com.hyper.podsrx.protocol.Aacp;
 import com.hyper.podsrx.protocol.Event;
 import com.hyper.podsrx.protocol.MotionCalibration;
 import com.hyper.podsrx.protocol.MotionCodec;
+import com.hyper.podsrx.protocol.MotionServiceDiscovery;
 import com.hyper.podsrx.protocol.Quaternion;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 /**
  * Host-owned dynamic head tracking, 3-axis calibration, and recenter controller running inside
@@ -30,6 +29,10 @@ final class HostHeadTracking {
     private static final String PREFS_NAME = "hyperpods_spatial_calibration";
     private static final long MOTION_TIMEOUT_MS = 2500L;
     private static final long DISCOVERY_IDLE_LIMIT_MS = 300_000L;
+    private static final long DESCRIPTOR_TIMEOUT_MS = 2_000L;
+    private static final long OWNER_TIMEOUT_MS = 1_200L;
+    private static final long OWNED_DESCRIPTOR_TIMEOUT_MS = 1_800L;
+    private static final long FIRST_POSE_TIMEOUT_MS = 4_000L;
 
     interface Listener {
         void onMotionStateChanged(boolean urgent);
@@ -62,7 +65,6 @@ final class HostHeadTracking {
     });
     private final AtomicReference<PoseSample> pendingPose = new AtomicReference<>();
     private final Object lock = new Object();
-    private final Map<Integer, MotionCodec.SensorService> services = new ConcurrentHashMap<>();
 
     private boolean closed;
     private boolean hostOwned;
@@ -88,6 +90,9 @@ final class HostHeadTracking {
     private long activeGeneration;
     private int requestSequence = 1024;
     private int profileService = 16;
+    private MotionServiceDiscovery discovery = new MotionServiceDiscovery();
+    private boolean ownerConfirmed;
+    private boolean acceptingPoses;
     private boolean ownershipTouched;
     private Integer ownershipBefore;
 
@@ -325,23 +330,31 @@ final class HostHeadTracking {
 
     void onMotionPacket(long generation, byte[] packet) {
         if (packet == null) return;
+        long packetOperation;
+        int query;
         int currentService;
+        boolean expectPose;
         synchronized (lock) {
-            if (closed || !active || generation != activeGeneration) return;
+            if (generation != activeGeneration || !isOpValid(operation)) return;
             packets++;
+            packetOperation = operation;
+            query = discovery.getQuery();
             currentService = profileService;
+            expectPose = acceptingPoses;
         }
         List<MotionCodec.SensorService> descriptors = MotionCodec.INSTANCE.services(packet);
-        if (!descriptors.isEmpty()) {
-            for (MotionCodec.SensorService svc : descriptors) services.put(svc.getId(), svc);
-        }
-        Event.Motion motion = MotionCodec.INSTANCE.decode(packet, currentService);
-        if (motion == null) return;
+        Event.Motion motion = expectPose ? MotionCodec.INSTANCE.decode(packet, currentService) : null;
+        if (descriptors.isEmpty() && motion == null) return;
 
         long now = SystemClock.elapsedRealtime();
         PoseSample toForward = null;
         synchronized (lock) {
-            if (closed || !active || generation != activeGeneration) return;
+            if (!isOpValid(packetOperation)) return;
+            if (!descriptors.isEmpty()) {
+                discovery.record(query, descriptors);
+                if (discovery.hasReply()) lock.notifyAll();
+            }
+            if (motion == null || !acceptingPoses || currentService != profileService) return;
             Quaternion q = motion.getOrientation();
             poses++;
             rateCount++;
@@ -366,6 +379,14 @@ final class HostHeadTracking {
         }
         if (toForward != null) {
             enqueuePose(toForward);
+        }
+    }
+
+    void onMotionOwner(long generation, int owner) {
+        synchronized (lock) {
+            if (generation != activeGeneration || !isOpValid(operation)) return;
+            ownerConfirmed = owner == 1;
+            if (ownerConfirmed) lock.notifyAll();
         }
     }
 
@@ -429,7 +450,10 @@ final class HostHeadTracking {
         startedAt = SystemClock.elapsedRealtime();
         rateAt = startedAt;
         rateCount = 0;
-        services.clear();
+        discovery = new MotionServiceDiscovery();
+        ownerConfirmed = false;
+        acceptingPoses = false;
+        profileService = 16;
         ownershipTouched = false;
         ownershipBefore = null;
     }
@@ -450,63 +474,58 @@ final class HostHeadTracking {
         }
         if (!waitOp(opGen, 800L)) return;
 
-        if (!session.writeRaw(aacpGen, MotionCodec.INSTANCE.descriptorRequest(nextSeq()))) {
-            stopIfStillOp(opGen, HubBundles.SPATIAL_NOTICE_ENABLE_FAILED, "");
-            return;
-        }
-        if (!waitOp(opGen, 2000L)) return;
+        if (!discoverServices(opGen, aacpGen, DESCRIPTOR_TIMEOUT_MS, true)) return;
 
-        Integer before = session.controlFirstValue(6);
+        Integer before = session.controlFirstValue(MotionCodec.OWNERSHIP_CONTROL);
         synchronized (lock) {
+            if (!isOpValid(opGen)) return;
             ownershipBefore = before;
+            ownerConfirmed = false;
         }
         if (before == null || before != 1) {
-            boolean sent = session.writeRaw(aacpGen, Aacp.INSTANCE.control(6, Collections.singletonList(1)));
+            boolean sent = session.writeRaw(aacpGen,
+                Aacp.INSTANCE.control(MotionCodec.OWNERSHIP_CONTROL, Collections.singletonList(1)));
             synchronized (lock) {
                 ownershipTouched = sent;
             }
-            if (!waitOp(opGen, 1200L)) return;
-            session.writeRaw(aacpGen, MotionCodec.INSTANCE.descriptorRequest(nextSeq()));
-            if (!waitOp(opGen, 1800L)) return;
+            if (!discoverOwnedServices(opGen, aacpGen)) return;
         }
 
-        List<Integer> candidates = new ArrayList<>();
-        for (MotionCodec.SensorService svc : services.values()) {
-            if ("devmotion6".equalsIgnoreCase(svc.getName())) candidates.add(svc.getId());
+        List<Integer> candidates;
+        synchronized (lock) {
+            if (!isOpValid(opGen)) return;
+            candidates = discovery.candidates();
         }
-        if (candidates.isEmpty()) candidates.addAll(Arrays.asList(16, 14, 6));
 
         for (int candidate : candidates) {
-            if (!isOpValid(opGen)) return;
-            synchronized (lock) { profileService = candidate; }
+            synchronized (lock) {
+                if (!isOpValid(opGen)) return;
+                profileService = candidate;
+                acceptingPoses = true;
+            }
             if (!session.writeRaw(aacpGen, MotionCodec.INSTANCE.subscription(candidate, 20000, nextSeq()))) {
                 stopIfStillOp(opGen, HubBundles.SPATIAL_NOTICE_MOTION_UNAVAILABLE, "");
                 return;
             }
-            long deadline = SystemClock.elapsedRealtime() + 4000L;
-            while (isOpValid(opGen)) {
-                synchronized (lock) {
-                    if (poses > 0) break;
-                }
-                long rem = deadline - SystemClock.elapsedRealtime();
-                if (rem <= 0L) break;
-                waitOp(opGen, Math.min(100L, rem));
-            }
+            if (!waitOp(opGen, FIRST_POSE_TIMEOUT_MS, () -> latest != null)) return;
             synchronized (lock) {
-                if (poses > 0) break;
+                if (!isOpValid(opGen)) return;
+                if (latest != null) break;
+                acceptingPoses = false;
             }
             session.writeRaw(aacpGen, MotionCodec.INSTANCE.subscription(candidate, 0, nextSeq()));
         }
 
-        boolean hasPoses;
+        long streamReadyMs;
         synchronized (lock) {
             if (!isOpValid(opGen)) return;
-            hasPoses = poses > 0;
+            streamReadyMs = latest == null ? -1L : SystemClock.elapsedRealtime() - startedAt;
         }
-        if (!hasPoses) {
+        if (streamReadyMs < 0L) {
             stopIfStillOp(opGen, HubBundles.SPATIAL_NOTICE_MOTION_UNAVAILABLE, "");
             return;
         }
+        DiagnosticLog.i(TAG, "Host motion stream ready after " + streamReadyMs + " ms");
 
         if (!startTracker) {
             synchronized (lock) {
@@ -565,6 +584,33 @@ final class HostHeadTracking {
         }
     }
 
+    private boolean discoverServices(long opGen, long aacpGen, long timeoutMs, boolean required) {
+        synchronized (lock) {
+            if (!isOpValid(opGen)) return false;
+            discovery.beginQuery();
+        }
+        boolean sent = session.writeRaw(aacpGen, MotionCodec.INSTANCE.descriptorRequest(nextSeq()));
+        if (!sent && required) {
+            stopIfStillOp(opGen, HubBundles.SPATIAL_NOTICE_ENABLE_FAILED, "");
+            return false;
+        }
+        return waitOp(opGen, timeoutMs, discovery::hasReply);
+    }
+
+    private boolean discoverOwnedServices(long opGen, long aacpGen) {
+        long fallbackAt = SystemClock.elapsedRealtime() + OWNER_TIMEOUT_MS;
+        if (!waitOp(opGen, OWNER_TIMEOUT_MS, () -> ownerConfirmed)) return false;
+        long earlyReplyWindow = fallbackAt - SystemClock.elapsedRealtime();
+        if (earlyReplyWindow > 0L) {
+            if (!discoverServices(opGen, aacpGen, earlyReplyWindow, false)) return false;
+            synchronized (lock) {
+                if (discovery.hasReply()) return isOpValid(opGen);
+            }
+        }
+        // Some firmware reports ownership before the motion descriptor becomes available.
+        return discoverServices(opGen, aacpGen, OWNED_DESCRIPTOR_TIMEOUT_MS, false);
+    }
+
     private void enqueuePose(PoseSample sample) {
         pendingPose.set(sample);
         synchronized (lock) {
@@ -618,17 +664,14 @@ final class HostHeadTracking {
         final boolean wasActive;
         final int svc;
         final long gen;
-        final boolean restore;
-        final Integer prevOwner;
         synchronized (lock) {
             if (closed || stopping) return;
             wasActive = active;
             svc = profileService;
             gen = activeGeneration;
-            restore = ownershipTouched;
-            prevOwner = ownershipBefore;
             operation++;
             active = false;
+            acceptingPoses = false;
             forwarding = false;
             trackingRequested = false;
             trackingStarting = false;
@@ -637,8 +680,6 @@ final class HostHeadTracking {
             collecting = false;
             stopping = true;
             rate = 0;
-            ownershipTouched = false;
-            ownershipBefore = null;
             setNoticeLocked(reasonNotice, detail);
             lock.notifyAll();
         }
@@ -646,6 +687,15 @@ final class HostHeadTracking {
         listener.onMotionStateChanged(true);
 
         motionWorker.execute(() -> {
+            boolean restore;
+            Integer prevOwner;
+            synchronized (lock) {
+                // The worker may have sent the ownership request just as cancellation began.
+                restore = ownershipTouched;
+                prevOwner = ownershipBefore;
+                ownershipTouched = false;
+                ownershipBefore = null;
+            }
             try {
                 if (wasActive && session.isSessionConnected()) {
                     session.writeRaw(gen, MotionCodec.INSTANCE.subscription(svc, 0, nextSeq()));
@@ -654,7 +704,7 @@ final class HostHeadTracking {
                 if (sh != null) sh.stopTrackingLocal();
                 if (restore && session.isSessionConnected()) {
                     if (prevOwner != null && prevOwner == 0) {
-                        session.writeRaw(gen, Aacp.INSTANCE.control(6, Collections.singletonList(0)));
+                        session.writeRaw(gen, Aacp.INSTANCE.control(MotionCodec.OWNERSHIP_CONTROL, Collections.singletonList(0)));
                     } else {
                         session.requestReadbackRestart(gen);
                     }
@@ -691,9 +741,14 @@ final class HostHeadTracking {
     }
 
     private boolean waitOp(long opGen, long durationMs) {
+        return waitOp(opGen, durationMs, () -> false);
+    }
+
+    private boolean waitOp(long opGen, long durationMs, BooleanSupplier ready) {
         long deadline = SystemClock.elapsedRealtime() + durationMs;
         synchronized (lock) {
             while (isOpValid(opGen)) {
+                if (ready.getAsBoolean()) return true;
                 long rem = deadline - SystemClock.elapsedRealtime();
                 if (rem <= 0L) return true;
                 try { lock.wait(rem); } catch (InterruptedException ignored) { return false; }

@@ -113,13 +113,15 @@ public final class HyperPodsModule extends XposedModule {
         }
         if (pkg.equals("com.milink.service")) {
             if (!processName.equals(pkg) && !processName.equals(pkg+":core") && !processName.equals(pkg+":ui")) return;
-            preferences=HubReader.remote();
+            HubReader reader = HubReader.remote();
+            preferences = reader;
+            NativeSpatialControlAdapter spatial = null;
+            try { spatial = NativeSpatialControlAdapter.install(this,loader,reader); installed("Native spatial control"); }
+            catch (Throwable error) { installationFailure("Native spatial control", error); }
             if (processName.equals(pkg+":ui")) {
-                try { NativeControlPanelAdapter.install(this,loader,preferences); installed("Native adaptive control row"); }
+                try { NativeControlPanelAdapter.install(this,loader,reader,spatial); installed("Native adaptive control row"); }
                 catch (Throwable error) { installationFailure("Native adaptive control row", error); }
             }
-            try { NativeSpatialControlAdapter.install(this,loader,preferences); installed("Native spatial control"); }
-            catch (Throwable error) { installationFailure("Native spatial control", error); }
             try { NativeSettingsAdapter.install(this,loader,preferences); installed("Native headset settings entry"); }
             catch (Throwable error) { installationFailure("Native headset settings entry", error); }
             return;

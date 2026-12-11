@@ -266,10 +266,12 @@ final class NativeControlHost {
     private boolean send(String command, int value) {
         HubHost hub = HubHost.current();
         String registeredAddress = preferences.getString("address", "");
-        if (hub == null || !hub.isHostOwned() || !livePresentation(registeredAddress)
-                || !preferences.getBoolean("native_connected", false)) {
+        if (hub == null || !hub.isHostOwned() || !livePresentation(registeredAddress)) {
             return false;
         }
+        // Fixed spatial rendering uses the system audio route during a bounded AACP readback.
+        boolean fixedSpatial = "spatial".equals(command) && value < 2;
+        if (!fixedSpatial && !preferences.getBoolean("native_connected", false)) return false;
         if ("anc".equals(command)) {
             if (preferences.getLong("panel_readback_until", 0) != 0) return false;
             boolean accepted = hub.submitPanelControl(registeredAddress, 0x0d, value);
