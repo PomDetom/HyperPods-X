@@ -42,6 +42,7 @@ final class NativeAirPodsDialogAdapter {
     private static final Map<Activity,Integer> closing=Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Activity,BroadcastReceiver> lidWatchers=Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Activity,Runnable> stateWatchers=Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Activity,PopupConnection> connections=new WeakHashMap<>();
     private static final Handler dismissHandler=new Handler(Looper.getMainLooper());
     private static final Set<Activity> dismissActivities=Collections.newSetFromMap(new WeakHashMap<>());
     private static boolean cleanupRegistered;
@@ -58,6 +59,8 @@ final class NativeAirPodsDialogAdapter {
             dismissActivities.clear();
             for(Activity activity:new ArrayList<>(lidWatchers.keySet()))stopFollowingLid(activity);
             for(Activity activity:new ArrayList<>(stateWatchers.keySet()))stopWatchingState(activity);
+            for(PopupConnection connection:new ArrayList<>(connections.values()))connection.close();
+            connections.clear();
             closing.clear();
             installed.clear();
             reported.clear();
@@ -122,6 +125,10 @@ final class NativeAirPodsDialogAdapter {
                 request=null;
             }
             if(request==null)return chain.proceed();
+            if(!request.getBooleanExtra("hyperpods_preview",false)){
+                request.putExtra("native_connected",PopupConnection.mediaOutputPresent(ownerActivity,
+                    request.getStringExtra("headset_addresses")));
+            }
             creating.set(request);
             try {
                 Object result=chain.proceed();
@@ -141,6 +148,13 @@ final class NativeAirPodsDialogAdapter {
                     if(ownerActivity!=null){
                         watchState(ownerActivity,owner,detail,request,preferences);
                         autoDismiss(ownerActivity);
+                        if(!request.getBooleanExtra("hyperpods_preview",false)){
+                            PopupConnection previous=connections.remove(ownerActivity);
+                            if(previous!=null)previous.close();
+                            PopupConnection connection=new PopupConnection(ownerActivity,request,preferences);
+                            connections.put(ownerActivity,connection);
+                            connection.attach(root);
+                        }
                     }
                 } catch(Exception | LinkageError error) { report("onActivityCreate",error); }
                 return result;
@@ -163,7 +177,7 @@ final class NativeAirPodsDialogAdapter {
                     int mask=value(request,preferences,"charging",0);
                     return new String[]{level(request,preferences,"left"),level(request,preferences,"right"),level(request,preferences,"box"),
                             "false","false",String.valueOf((mask&1)!=0),String.valueOf((mask&2)!=0),String.valueOf((mask&4)!=0),
-                            request.getStringExtra("headset_addresses"),connected(request,preferences)?"2":"0",headset(request,preferences).name};
+                            request.getStringExtra("headset_addresses"),connected(request)?"2":"0",headset(request,preferences).name};
                 }
             } catch(Exception | LinkageError error) { report("getAirPodsState",error); }
             return result;
@@ -207,6 +221,8 @@ final class NativeAirPodsDialogAdapter {
                 if(request!=null){
                     View root=(View)field(owner,"mView").get(owner);
                     applyDetailViews(root,request,preferences);
+                    PopupConnection connection=connections.get(field(owner,"mActivityContext").get(owner));
+                    if(connection!=null)connection.render();
                 }
             } catch(Exception | LinkageError error) { report("setConnectSuccessLayoutDetail",error); }
             return result;
@@ -332,7 +348,6 @@ final class NativeAirPodsDialogAdapter {
     private static Intent adopt(Intent request,SharedPreferences preferences) {
         for(String key:new String[]{"left","right","box","box_history","charging"})
             request.putExtra("native_"+key,preferences.getInt("native_"+key,key.equals("charging")?0:-1));
-        request.putExtra("native_connected",preferences.getBoolean("native_connected",false));
         String name=null;
         BluetoothDevice device=request.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice.class);
         try { if(device!=null)name=device.getAlias(); } catch(SecurityException ignored) { }
@@ -392,6 +407,9 @@ final class NativeAirPodsDialogAdapter {
     }
     static void stopFollowingLid(Activity activity) {
         stopWatchingState(activity);
+        PopupConnection connection=connections.remove(activity);
+        if(connection!=null)connection.close();
+        dismissHandler.removeCallbacksAndMessages(activity);
         dismissActivities.remove(activity);
         BroadcastReceiver receiver=lidWatchers.remove(activity);
         if(receiver!=null)try{activity.unregisterReceiver(receiver);}catch(IllegalArgumentException ignored){}
@@ -409,7 +427,7 @@ final class NativeAirPodsDialogAdapter {
             if(label!=null)label.setText(validLevel(amount)?amount+"%"+(history?HookStrings.get(host, R.string.hook_previous_reading):""):"—");
         }
         TextView caption=(TextView)find(root,host,"textCharacters");
-        if(caption!=null)caption.setText(request.getBooleanExtra("hyperpods_preview",false)?HookStrings.get(host, R.string.hook_popup_preview):connected(request,preferences)?HookStrings.get(host, R.string.hook_connected):HookStrings.get(host, R.string.hook_case_opened));
+        if(caption!=null)caption.setText(request.getBooleanExtra("hyperpods_preview",false)?HookStrings.get(host, R.string.hook_popup_preview):connected(request)?HookStrings.get(host, R.string.hook_connected):HookStrings.get(host, R.string.hook_case_opened));
         for(String id:new String[]{"imageViewBoxLayout","textViewBoxBattery","textViewBoxBatteryPercent"}){
             View box=find(root,host,id);if(box!=null)box.setVisibility(View.VISIBLE);
         }
@@ -421,7 +439,6 @@ final class NativeAirPodsDialogAdapter {
             value(request,preferences,"right",-1),
             boxLevel(request,preferences),
             value(request,preferences,"charging",0),
-            connected(request,preferences)?1:0,
         };
     }
 
@@ -431,6 +448,11 @@ final class NativeAirPodsDialogAdapter {
         SharedPreferences.OnSharedPreferenceChangeListener listener=(prefs,key)->main.post(()->{
             if(!ReloadLifecycle.isActive()||activity.isFinishing()||activity.isDestroyed()){
                 stopWatchingState(activity);
+                return;
+            }
+            if(!preferences.getString("address","").equalsIgnoreCase(request.getStringExtra("headset_addresses"))){
+                stopWatchingState(activity);
+                finishModulePopup(activity);
                 return;
             }
             int[] next=renderedSnapshot(request,preferences);
@@ -462,11 +484,17 @@ final class NativeAirPodsDialogAdapter {
         if(!ReloadLifecycle.isActive())return;
         prepareCleanup();
         try {
-            if(isModulePopup(activity)&&dismissActivities.add(activity))dismissHandler.postDelayed(()->{
+            if(isModulePopup(activity)&&dismissActivities.add(activity))resetDismiss(activity,false);
+        } catch(RuntimeException | LinkageError error) { report("autoDismiss",error); }
+    }
+    static void resetDismiss(Activity activity,boolean pending) {
+        dismissHandler.removeCallbacksAndMessages(activity);
+        if(!pending&&dismissActivities.contains(activity)){
+            dismissHandler.postDelayed(()->{
                 dismissActivities.remove(activity);
                 if(ReloadLifecycle.isActive())finishModulePopup(activity);
-            },8000);
-        } catch(RuntimeException | LinkageError error) { report("autoDismiss",error); }
+            },activity,8000);
+        }
     }
     private static boolean isModulePopup(Activity activity) {
         return activity.getClass().getName().equals(PopupDriver.DIALOG)
@@ -507,8 +535,8 @@ final class NativeAirPodsDialogAdapter {
         long age=System.currentTimeMillis()-preferences.getLong("updated",0);
         return age>=0&&age<15000;
     }
-    private static boolean connected(Intent request,SharedPreferences preferences){
-        return fresh(preferences)?preferences.getBoolean("native_connected",false):request.getBooleanExtra("native_connected",false);
+    private static boolean connected(Intent request){
+        return request.getBooleanExtra("native_connected",false);
     }
     private static String level(Intent request,SharedPreferences preferences,String key){
         int value="box".equals(key)?boxLevel(request,preferences):value(request,preferences,key,-1);
@@ -530,7 +558,7 @@ final class NativeAirPodsDialogAdapter {
         Class<?> type=info.getClass();
         type.getMethod("setDevice",String.class).invoke(info,request.getStringExtra("headset_addresses"));
         type.getMethod("setDeviceModel",String.class).invoke(info,headset(request,preferences).name);
-        type.getMethod("setConnectState",int.class).invoke(info,connected(request,preferences)?2:0);
+        type.getMethod("setConnectState",int.class).invoke(info,connected(request)?2:0);
         type.getMethod("setLeftBattery",int.class).invoke(info,value(request,preferences,"left",-1));
         type.getMethod("setRightBattery",int.class).invoke(info,value(request,preferences,"right",-1));
         type.getMethod("setBoxBattery",int.class).invoke(info,boxLevel(request,preferences));
@@ -543,7 +571,7 @@ final class NativeAirPodsDialogAdapter {
         }catch(NoSuchFieldException ignored){}
         throw new NoSuchFieldException(name);
     }
-    private static View find(View root,Context context,String name){
+    static View find(View root,Context context,String name){
         int id=context.getResources().getIdentifier(name,"id","com.xiaomi.bluetooth.sample.preloadedFeature");
         return id==0?null:root.findViewById(id);
     }

@@ -7,6 +7,7 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewParent;
 
 /** Volume-bar-style capsule progress slider for Fusion Device Center adaptive strength. */
@@ -35,12 +36,16 @@ final class NativeAdaptiveSliderView extends View {
     private final float density;
     private int value = 50;
     private boolean dragging;
+    private final int touchSlop;
+    private float downX, downY;
+    private boolean tracking;
     private OnSliderChangeListener listener;
     private Runnable anchorHapticListener;
 
     NativeAdaptiveSliderView(Context context) {
         super(context);
         density = context.getResources().getDisplayMetrics().density;
+        touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         trackPaint.setStyle(Paint.Style.FILL);
         trackPaint.setColor(TRACK_BG);
         fillPaint.setStyle(Paint.Style.FILL);
@@ -78,7 +83,8 @@ final class NativeAdaptiveSliderView extends View {
         if (isEnabled() == enabled) return;
         super.setEnabled(enabled);
         setAlpha(enabled ? 1f : 0.4f);
-        if (!enabled && dragging) {
+        if (!enabled && tracking) {
+            tracking = false;
             dragging = false;
             requestDisallowIntercept(false);
             invalidate();
@@ -132,18 +138,24 @@ final class NativeAdaptiveSliderView extends View {
         int action = event.getActionMasked();
         switch (action) {
             case MotionEvent.ACTION_DOWN -> {
-                requestDisallowIntercept(true);
-                dragging = true;
-                int previous = value;
-                int next = valueFromX(event.getX());
-                value = next;
-                invalidate();
-                if (isAnchor(next) || crossedAnchor(previous, next)) triggerAnchorHaptic();
-                if (listener != null) listener.onSliderChanged(next, false);
+                downX = event.getX();
+                downY = event.getY();
+                tracking = true;
                 return true;
             }
             case MotionEvent.ACTION_MOVE -> {
-                if (!dragging) return false;
+                if (!tracking) return false;
+                if (!dragging) {
+                    float dx = Math.abs(event.getX() - downX);
+                    float dy = Math.abs(event.getY() - downY);
+                    if (Math.max(dx, dy) <= touchSlop) return true;
+                    if (dy >= dx) {
+                        tracking = false;
+                        return false;
+                    }
+                    dragging = true;
+                    requestDisallowIntercept(true);
+                }
                 int previous = value;
                 int next = valueFromX(event.getX());
                 if (next != previous) {
@@ -155,7 +167,9 @@ final class NativeAdaptiveSliderView extends View {
                 return true;
             }
             case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (!dragging) return false;
+                if (!tracking) return false;
+                tracking = false;
+                if (!dragging && action == MotionEvent.ACTION_CANCEL) return true;
                 int previous = value;
                 int next = action == MotionEvent.ACTION_UP ? valueFromX(event.getX()) : value;
                 dragging = false;

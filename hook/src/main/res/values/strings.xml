@@ -38,6 +38,10 @@
     <string name="hook_previous_reading">" (previous)"</string>
     <string name="hook_popup_preview">"Popup Preview"</string>
     <string name="hook_connected">"Connected"</string>
+    <string name="hook_popup_connect">"Connect"</string>
+    <string name="hook_popup_connecting">"Connecting…"</string>
+    <string name="hook_popup_retry">"Reconnect"</string>
+    <string name="hook_popup_failed">"Connection failed. Try again."</string>
     <string name="hook_case_opened">"Case opened"</string>
     <string name="hook_adaptive">"Adaptive"</string>
     <string name="hook_popup_preview_prefix">"Popup Preview · "</string>

@@ -6,6 +6,7 @@ import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothStatusCodes;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -160,6 +161,16 @@ final class PopupDriver {
             return;
         }
         BluetoothDevice device = context.getSystemService(BluetoothManager.class).getAdapter().getRemoteDevice(address);
+        connectProfiles(context, device);
+    }
+
+    /** A user click follows the system's device selection policy, even with another output present. */
+    static boolean connectPairedDevice(Context context, BluetoothDevice device) {
+        if (device.getBondState() != BluetoothDevice.BOND_BONDED) return false;
+        return connectProfiles(context, device);
+    }
+
+    private static boolean connectProfiles(Context context, BluetoothDevice device) {
         try {
             Class<?> serviceType = Class.forName("com.android.bluetooth.ble.app.fastconnect.MiuiFastConnectService", false, context.getClassLoader());
             Object service = serviceType.getMethod("getInstance").invoke(null);
@@ -167,7 +178,7 @@ final class PopupDriver {
             if (cached != null) {
                 cached.getClass().getMethod("connect", boolean.class).invoke(cached, true);
                 DiagnosticLog.i("HyperPods-X", "Requested ROM A2DP/HFP reconnect for AirPods");
-                return;
+                return true;
             }
         } catch (ReflectiveOperationException | RuntimeException error) {
             DiagnosticLog.w("HyperPods-X", "ROM A2DP/HFP reconnect unavailable", error);
@@ -177,8 +188,10 @@ final class PopupDriver {
         try {
             Object status = BluetoothDevice.class.getMethod("connect").invoke(device);
             DiagnosticLog.i("HyperPods-X", "Requested stack A2DP/HFP connect for AirPods: " + status);
+            return status == null || Boolean.TRUE.equals(status) || Integer.valueOf(BluetoothStatusCodes.SUCCESS).equals(status);
         } catch (ReflectiveOperationException | RuntimeException error) {
             DiagnosticLog.w("HyperPods-X", "Stack A2DP/HFP connect unavailable", error);
+            return false;
         }
     }
 

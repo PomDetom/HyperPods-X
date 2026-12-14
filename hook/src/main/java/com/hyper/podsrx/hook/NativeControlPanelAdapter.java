@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -26,6 +27,7 @@ import android.view.accessibility.AccessibilityEvent;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import com.hyper.podsrx.protocol.ControlCommands;
 import com.hyper.podsrx.protocol.NoiseModeSelection;
@@ -105,6 +107,8 @@ final class NativeControlPanelAdapter {
     });
 
     private static final class CompactState {
+        WeakReference<View> panelRoot = new WeakReference<>(null);
+        boolean portrait;
         boolean volumeSaved;
         boolean volumeApplied;
         int origVolumeMinHeight;
@@ -481,7 +485,7 @@ final class NativeControlPanelAdapter {
                     View detail = (View) chain.getThisObject();
                     Object info = adapter.deviceInfo.invoke(detail);
                     String target = info == null ? null : (String) adapter.address.get(info);
-                    if (adapter.cardTarget(detail.getContext(), target)) {
+                    if (adapter.cardTarget(detail.getContext(), target) && isPortraitPanel(detail, panelRoot(detail))) {
                         float measured = adapter.measureCompactPanelHeight(detail);
                         if (measured > 0f) {
                             Object animState = chain.getArg(1);
@@ -733,13 +737,30 @@ final class NativeControlPanelAdapter {
         View view = detail.findViewById(cardId);
         View title = detail.findViewById(titleId);
         if (!(view instanceof ViewGroup card) || !cardType.isInstance(card) || title == null) return;
-        boolean chromeChanged = applyCompactPanelChrome(detail, isTarget);
-        boolean volumeChanged = applyCompactVolume(detail, title, isTarget);
+        View root = panelRoot(detail);
+        boolean portrait = isPortraitPanel(detail, root);
+        CompactState state = compactDetails.get(detail);
+        if (state != null && state.panelRoot.get() != root) {
+            // HeadSetsDetail may be retained while the ROM inflates the other orientation's children.
+            detail.removeOnLayoutChangeListener(layoutListener);
+            compactDetails.remove(detail);
+            state = null;
+        }
+        if (isTarget && state == null) {
+            state = new CompactState();
+            state.panelRoot = new WeakReference<>(root);
+            compactDetails.put(detail, state);
+            detail.addOnLayoutChangeListener(layoutListener);
+        }
+        if (state != null) state.portrait = portrait;
+        boolean compact = isTarget && portrait;
+        boolean chromeChanged = applyCompactPanelChrome(detail, compact);
+        boolean volumeChanged = applyCompactVolume(detail, title, compact);
         boolean quickChanged = applyQuickActionRow(detail, title, isTarget ? detailTarget : null);
         int mode = confirmedMode(detail);
         Panel panel = panels.get(card);
         if (mode == 0) {
-            boolean spatialChanged = !isTarget && matchSpatialHeightToAnc(detail, card, false);
+            boolean spatialChanged = !compact && matchSpatialHeightToAnc(detail, card, false);
             if (panel != null) {
                 panel.noiseRequest = null;
                 panel.clearAdaptiveOptimistic();
@@ -790,7 +811,7 @@ final class NativeControlPanelAdapter {
         panel.address = target;
         adaptive.setVisibility(View.VISIBLE);
         panel.arrange(card, true);
-        boolean spatialChanged = matchSpatialHeightToAnc(detail, card, isTarget);
+        boolean spatialChanged = matchSpatialHeightToAnc(detail, card, compact);
         HubBundles.State snapshot = preferences.state();
         settleNoiseRequest(detail, panel, mode, snapshot);
         boolean pending = snapshot.control.ancPending || panel.noiseRequest != null;
@@ -857,6 +878,33 @@ final class NativeControlPanelAdapter {
             panel.lastMode = mode;
         }
     }
+
+    private static View panelRoot(View detail) {
+        int id = detail.getResources().getIdentifier("headsets_control", "id", detail.getContext().getPackageName());
+        return id == 0 ? null : detail.findViewById(id);
+    }
+
+    // Landscape has a fixed-width artwork column, a divider and a separate scrolling control column.
+    // A 300dp override on the entire row would leave the scroll view with zero width.
+    private static boolean isPortraitPanel(View detail, View root) {
+        return detail.getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT
+            && root instanceof LinearLayout panel && panel.getOrientation() == LinearLayout.VERTICAL
+            && panel.getChildCount() == 1 && panel.getChildAt(0) instanceof ScrollView;
+    }
+
+    private final View.OnLayoutChangeListener layoutListener = (detail, l, t, r, b, ol, ot, or, ob) -> {
+        if (!active()) return;
+        CompactState state = compactDetails.get(detail);
+        View root = panelRoot(detail);
+        if (state == null || (state.panelRoot.get() == root && state.portrait == isPortraitPanel(detail, root))) return;
+        main.post(() -> {
+            if (!active() || !detail.isAttachedToWindow()) return;
+            try { refresh(detail); }
+            catch (ReflectiveOperationException | RuntimeException error) {
+                DiagnosticLog.w("HyperPods-X", "Native headset layout refresh unavailable", error);
+            }
+        });
+    };
 
     private void scheduleUpdateHeight(View detail) {
         main.post(() -> {
@@ -1120,7 +1168,9 @@ final class NativeControlPanelAdapter {
 
     private void enforceHiddenNativeControls(View detail) {
         CompactState state = compactDetails.get(detail);
-        if (state == null || !state.quickApplied) return;
+        if (state == null || !state.quickApplied || state.panelRoot.get() != panelRoot(detail)) return;
+        View row = state.quickRow.get();
+        if (row == null || row.getParent() == null) return;
         String pkg = detail.getContext().getPackageName();
         int audioRingId = detail.getResources().getIdentifier("audio_ring_card", "id", pkg);
         int miAudioRingId = detail.getResources().getIdentifier("mi_audio_ring_card", "id", pkg);
@@ -1148,12 +1198,28 @@ final class NativeControlPanelAdapter {
         int audioRingId = detail.getResources().getIdentifier("audio_ring_card", "id", pkg);
         int miAudioRingId = detail.getResources().getIdentifier("mi_audio_ring_card", "id", pkg);
         int moreSettingsId = detail.getResources().getIdentifier("headset_more_settings", "id", pkg);
-        int volumeBarId = detail.getResources().getIdentifier("volume_bar", "id", pkg);
         View audioRing = audioRingId == 0 ? null : detail.findViewById(audioRingId);
         View miAudioRing = miAudioRingId == 0 ? null : detail.findViewById(miAudioRingId);
         View moreSettings = moreSettingsId == 0 ? null : detail.findViewById(moreSettingsId);
-        View volumeBar = volumeBarId == 0 ? null : detail.findViewById(volumeBarId);
         CompactState state = compactDetails.get(detail);
+        View anchor = state == null ? null : state.volumeHeader.get();
+        // Use the native volume section in the same scrolling column as the ANC controls.
+        if (anchor == null || anchor.getParent() == null) {
+            anchor = null;
+            for (String name : new String[] {"volume_bar", "miplay_volume"}) {
+                int id = detail.getResources().getIdentifier(name, "id", pkg);
+                View volume = id == 0 ? null : detail.findViewById(id);
+                if (volume != null && ancTitleView != null && volume.getParent() == ancTitleView.getParent()) {
+                    anchor = volume;
+                    break;
+                }
+            }
+        }
+        if (anchor == null) anchor = ancTitleView;
+        if (anchor == null || !(anchor.getParent() instanceof LinearLayout column)
+                || column.getOrientation() != LinearLayout.VERTICAL || !(column.getParent() instanceof ScrollView)) {
+            target = null; // Preserve native settings and ring actions on unrecognized layouts.
+        }
         if (target != null) {
             if (state == null) {
                 state = new CompactState();
@@ -1198,9 +1264,6 @@ final class NativeControlPanelAdapter {
                 changed = true;
             }
 
-            View anchor = state.volumeHeader.get();
-            if (anchor == null || anchor.getParent() == null) anchor = volumeBar;
-            if (anchor == null && ancTitleView != null) anchor = ancTitleView;
             if (anchor != null && anchor.getParent() instanceof ViewGroup parent) {
                 int anchorIndex = parent.indexOfChild(anchor);
                 if (row.getParent() != parent) {
@@ -1479,7 +1542,7 @@ final class NativeControlPanelAdapter {
             }
             state.spatialApplied = true;
             ancCard.post(() -> {
-                if (!active() || !detail.isAttachedToWindow()) return;
+                if (!active() || !detail.isAttachedToWindow() || !isPortraitPanel(detail, panelRoot(detail))) return;
                 int ancHeight = ancCard.getHeight();
                 ViewGroup.LayoutParams lp = spatialCard.getLayoutParams();
                 if (ancHeight > 0 && lp != null && lp.height != ancHeight) {
@@ -1934,6 +1997,7 @@ final class NativeControlPanelAdapter {
             compacted = new ArrayList<>(compactDetails.keySet());
         }
         for (View detail : compacted) {
+            detail.removeOnLayoutChangeListener(layoutListener);
             applyCompactPanelChrome(detail, false);
             applyCompactVolume(detail, null, false);
             applyQuickActionRow(detail, null, null);
