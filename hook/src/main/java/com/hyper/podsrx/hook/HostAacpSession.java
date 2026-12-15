@@ -27,7 +27,6 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -50,7 +49,7 @@ import kotlin.Unit;
  * Host-owned BR/EDR L2CAP PSM 0x1001 AACP session running inside {@code com.xiaomi.bluetooth}.
  * Drives handshake, readback, and unified setting/EQ writes independently of the App process.
  */
-final class HostAacpSession {
+final class HostAacpSession implements BluetoothProfile.ServiceListener {
     private static final String TAG = "HyperPods-X";
 
     interface Listener {
@@ -146,8 +145,9 @@ final class HostAacpSession {
     private String address = "";
     private long generation;
     private boolean aclUp;
-    private boolean a2dpUp;
-    private boolean hfpUp;
+    private final AacpSessionPolicy.AudioLink audioLink = new AacpSessionPolicy.AudioLink();
+    private BluetoothProfile a2dpProxy;
+    private BluetoothProfile a2dpService;
     private long linkedAtMs;
     private boolean reconnectRequested;
     private BluetoothSocket activeSocket;
@@ -187,7 +187,14 @@ final class HostAacpSession {
             filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
             filter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
             filter.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
+            filter.addAction(BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED);
             context.registerReceiver(receiver, filter, null, main, Context.RECEIVER_EXPORTED);
+            try {
+                context.getSystemService(BluetoothManager.class).getAdapter()
+                    .getProfileProxy(context, this, BluetoothProfile.A2DP);
+            } catch (RuntimeException error) {
+                DiagnosticLog.w(TAG, "Host A2DP snapshot unavailable, waiting for profile events", error);
+            }
 
             readerWorker = new Thread(this::runLoop, "HyperPods-host-aacp");
             readerWorker.setDaemon(true);
@@ -213,18 +220,19 @@ final class HostAacpSession {
             toClose = activeSocket;
             activeSocket = null;
             reconnectRequested = true;
-            refreshColdLinkLocked();
+            clearLinkLocked();
+            resetCommandState();
+            syncMediaLocked();
             lock.notifyAll();
         }
-        resetCommandState();
         closeQuietly(toClose);
         return updatedGeneration;
     }
 
     void requestReconnect() {
         synchronized (lock) {
-            if (closed || !enabled || address.isEmpty()) return;
-            refreshColdLinkLocked();
+            // A lid event received during a session must not bypass a later disconnect's backoff.
+            if (closed || !enabled || address.isEmpty() || activeSocket != null) return;
             reconnectRequested = true;
             lock.notifyAll();
         }
@@ -344,47 +352,40 @@ final class HostAacpSession {
 
     void requestReadbackRestart(long expectedGeneration) {
         BluetoothSocket toClose;
-        String target;
-        boolean liveAudio;
         long gen;
         synchronized (lock) {
-            if (closed || !enabled || (expectedGeneration > 0L && expectedGeneration != generation)) return;
+            if (expectedGeneration > 0L && expectedGeneration != generation) return;
             toClose = activeSocket;
-            target = address;
-            liveAudio = a2dpUp || hfpUp;
             gen = generation;
         }
-        if (toClose == null) return;
-        if (!liveAudio && !target.isEmpty()) {
-            liveAudio = NativeControlHost.isSystemAudioConnected(context, target);
-        }
-        final boolean audioNow = liveAudio;
-        final long currentSession = socketSessionSeq.get();
+        restartForReadback(toClose, socketSessionSeq.get(), gen, "state");
+    }
+
+    private void restartForReadback(BluetoothSocket socket, long session, long gen, String reason) {
         final long until = SystemClock.elapsedRealtime() + ControlCommands.READBACK_WINDOW_MS;
-        boolean armed = commands.prepareReadback(currentSession, () -> {
-            synchronized (stateLock) {
-                if (!sessionConnected) return false;
-                lastAudioRoute = lastAudioRoute || audioNow;
-                controlRefreshUntil = until;
-                return true;
-            }
-        });
-        if (!armed) return;
-        watchdogs.schedule(() -> expireReadbackWindow(until, gen),
-            ControlCommands.READBACK_WINDOW_MS, TimeUnit.MILLISECONDS);
-        DiagnosticLog.i(TAG, "Host AACP reopening channel for state readback");
-        emitSnapshot(gen);
-        closeQuietly(toClose);
         synchronized (lock) {
-            if (!closed && enabled && gen == generation) {
-                reconnectRequested = true;
-                lock.notifyAll();
-            }
+            if (closed || !enabled || gen != generation || socket == null || activeSocket != socket) return;
+            boolean armed = commands.prepareReadback(session, () -> {
+                synchronized (stateLock) {
+                    if (!sessionConnected || !audioLink.getCanOpen()) return false;
+                    controlRefreshUntil = until;
+                    return true;
+                }
+            });
+            if (!armed) return;
+            watchdogs.schedule(() -> expireReadbackWindow(until, gen),
+                ControlCommands.READBACK_WINDOW_MS, TimeUnit.MILLISECONDS);
+            reconnectRequested = true;
+            lock.notifyAll();
         }
+        DiagnosticLog.i(TAG, "Host AACP reopening channel for " + reason + " readback");
+        emitSnapshot(gen);
+        closeQuietly(socket);
     }
 
     void close() {
         BluetoothSocket toClose;
+        BluetoothProfile proxy;
         BroadcastReceiver reg;
         Thread reader;
         Thread writer;
@@ -395,6 +396,8 @@ final class HostAacpSession {
             generation++;
             toClose = activeSocket;
             activeSocket = null;
+            proxy = a2dpProxy;
+            a2dpProxy = a2dpService = null;
             reg = receiver;
             receiver = null;
             reader = readerWorker;
@@ -408,6 +411,7 @@ final class HostAacpSession {
         if (reg != null) {
             try { context.unregisterReceiver(reg); } catch (IllegalArgumentException ignored) {}
         }
+        if (proxy != null) closeProfile(proxy);
         watchdogs.shutdownNow();
         if (reader != null) reader.interrupt();
         if (writer != null) writer.interrupt();
@@ -517,41 +521,9 @@ final class HostAacpSession {
 
     private void handleReadbackTimeout(ControlCommands.Command cmd, BluetoothSocket targetSocket,
             long writtenSession, long gen) {
-        BluetoothSocket current;
-        String target;
-        boolean liveAudio;
-        synchronized (lock) {
-            if (closed || !enabled || gen != generation) return;
-            current = activeSocket;
-            target = address;
-            liveAudio = a2dpUp || hfpUp;
-        }
-        if (current != targetSocket || !commands.claimReadback(cmd)) return;
-
+        if (!commands.claimReadback(cmd)) return;
         try {
-            if (!liveAudio && !target.isEmpty()) {
-                liveAudio = NativeControlHost.isSystemAudioConnected(context, target);
-            }
-            final boolean audioNow = liveAudio;
-            final long until = SystemClock.elapsedRealtime() + ControlCommands.READBACK_WINDOW_MS;
-            boolean armed = commands.prepareReadback(writtenSession, () -> {
-                synchronized (stateLock) {
-                    if (!sessionConnected) return false;
-                    lastAudioRoute = lastAudioRoute || audioNow;
-                    controlRefreshUntil = until;
-                    return true;
-                }
-            });
-            if (!armed) return;
-            watchdogs.schedule(() -> expireReadbackWindow(until, gen),
-                ControlCommands.READBACK_WINDOW_MS, TimeUnit.MILLISECONDS);
-            DiagnosticLog.i(TAG, "Host AACP reopening channel for setting readback (token=" + cmd.getToken() + ")");
-            emitSnapshot(gen);
-            closeQuietly(targetSocket);
-            synchronized (lock) {
-                reconnectRequested = true;
-                lock.notifyAll();
-            }
+            restartForReadback(targetSocket, writtenSession, gen, "setting (token=" + cmd.getToken() + ")");
         } finally {
             watchdogs.schedule(commands::releaseReadback, 1_000L, TimeUnit.MILLISECONDS);
         }
@@ -582,152 +554,186 @@ final class HostAacpSession {
             cmd.getId(), cmd.getToken(), gen, HubBundles.CommandResult.REASON_TIMEOUT));
     }
 
-    private void handleBroadcast(Intent intent) {
-        String action = intent.getAction();
-        if (action == null) return;
-        if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
-            int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
-            BluetoothSocket toClose = null;
-            boolean notifyAudioLost = false;
-            long genSnapshot = 0L;
-            synchronized (lock) {
-                if (state == BluetoothAdapter.STATE_ON) {
-                    refreshColdLinkLocked();
-                    reconnectRequested = true;
-                    lock.notifyAll();
-                } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
-                    boolean prevA2dp = a2dpUp;
-                    aclUp = false;
-                    a2dpUp = false;
-                    hfpUp = false;
-                    toClose = activeSocket;
-                    activeSocket = null;
-                    notifyAudioLost = enabled && !closed && prevA2dp;
-                    genSnapshot = generation;
-                    lock.notifyAll();
-                }
-            }
-            if (notifyAudioLost) {
-                final long finalGen = genSnapshot;
-                main.post(() -> listener.onAudioReadyChanged(finalGen, false));
-            }
-            closeQuietly(toClose);
-            return;
-        }
-
-        BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
-        if (device == null) return;
-        String target;
-        long gen;
-        boolean updateAudioRoute = false;
-        boolean nextAudio = false;
+    @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
         synchronized (lock) {
-            target = address;
-            gen = generation;
-            if (target.isEmpty() || !target.equalsIgnoreCase(device.getAddress())) return;
-            if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
-                int bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR);
-                if (bond == BluetoothDevice.BOND_NONE) {
-                    BluetoothSocket toClose = activeSocket;
-                    activeSocket = null;
-                    aclUp = false;
-                    a2dpUp = false;
-                    hfpUp = false;
-                    generation++;
-                    lock.notifyAll();
-                    resetCommandState();
-                    closeQuietly(toClose);
-                    main.post(() -> listener.onBondLost(gen, target));
-                }
+            if (!closed) {
+                a2dpProxy = a2dpService = proxy;
+                syncMediaLocked();
                 return;
             }
-            if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
-                aclUp = true;
-                linkedAtMs = SystemClock.elapsedRealtime();
-                reconnectRequested = true;
-                lock.notifyAll();
-            } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
-                boolean prevA2dp = a2dpUp;
-                aclUp = false;
-                a2dpUp = false;
-                hfpUp = false;
-                BluetoothSocket toClose = activeSocket;
-                activeSocket = null;
-                lock.notifyAll();
-                if (enabled && prevA2dp) {
-                    main.post(() -> listener.onAudioReadyChanged(gen, false));
-                }
-                closeQuietly(toClose);
-            } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
-                int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
-                boolean prevA2dp = a2dpUp;
-                boolean nextA2dp = state == BluetoothProfile.STATE_CONNECTED;
-                a2dpUp = nextA2dp;
-                if (a2dpUp) { aclUp = true; reconnectRequested = true; }
-                updateAudioRoute = enabled;
-                nextAudio = a2dpUp || hfpUp;
-                lock.notifyAll();
-                if (enabled && (prevA2dp != nextA2dp || state == BluetoothProfile.STATE_DISCONNECTED)) {
-                    main.post(() -> listener.onAudioReadyChanged(gen, nextA2dp));
-                }
-            } else if (BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
-                int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
-                hfpUp = state == BluetoothProfile.STATE_CONNECTED;
-                if (hfpUp) { aclUp = true; reconnectRequested = true; }
-                updateAudioRoute = enabled;
-                nextAudio = a2dpUp || hfpUp;
-                lock.notifyAll();
-            }
         }
-        if (updateAudioRoute) {
-            if (!nextAudio) {
-                nextAudio = NativeControlHost.isSystemAudioConnected(context, target);
-            }
-            boolean routeChanged = false;
-            synchronized (stateLock) {
-                if (sessionConnected && lastAudioRoute != nextAudio) {
-                    lastAudioRoute = nextAudio;
-                    routeChanged = true;
-                }
-            }
-            if (routeChanged) {
-                emitSnapshot(gen);
+        closeProfile(proxy);
+    }
+
+    @Override public void onServiceDisconnected(int profile) {
+        synchronized (lock) {
+            a2dpService = null;
+            if (!closed) updateAudioLocked(false, audioLink.getSco());
+        }
+    }
+
+    private void closeProfile(BluetoothProfile proxy) {
+        try {
+            context.getSystemService(BluetoothManager.class).getAdapter()
+                .closeProfileProxy(BluetoothProfile.A2DP, proxy);
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Host A2DP proxy cleanup failed", error);
+        }
+    }
+
+    // Cold start can miss the original broadcast. A generic output or HFP link is not A2DP.
+    private void syncMediaLocked() {
+        if (!enabled || address.isEmpty() || a2dpService == null) return;
+        try {
+            BluetoothAdapter adapter = context.getSystemService(BluetoothManager.class).getAdapter();
+            BluetoothDevice device = adapter.getRemoteDevice(address);
+            boolean media = a2dpService.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED;
+            updateAudioLocked(media, audioLink.getSco());
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Host A2DP snapshot unavailable", error);
+        }
+    }
+
+    private void clearLinkLocked() {
+        aclUp = false;
+        linkedAtMs = 0L;
+        audioLink.reset();
+    }
+
+    private void updateAudioLocked(boolean media, boolean sco) {
+        boolean previousMedia = audioLink.getA2dp();
+        if (previousMedia == media && audioLink.getSco() == sco) return;
+        long gen = generation;
+        boolean lost = audioLink.update(media, sco, SystemClock.uptimeMillis());
+        if (audioLink.getHasAudio()) aclUp = true;
+        if (audioLink.getCanOpen() && activeSocket == null) reconnectRequested = true;
+        lock.notifyAll();
+        if (!enabled) return;
+        DiagnosticLog.i(TAG, "Host AACP audio: a2dp=" + media + ", sco=" + sco);
+        if (previousMedia != media) main.post(() -> listener.onAudioReadyChanged(gen, media));
+        BluetoothSocket socket = activeSocket;
+        if (lost) {
+            main.postDelayed(() -> releaseAfterAudioLoss(gen, socket), AacpSessionPolicy.AUDIO_LOSS_GRACE_MS);
+        }
+        synchronized (stateLock) {
+            if (sessionConnected && lastAudioRoute != audioLink.getHasAudio()) {
+                lastAudioRoute = audioLink.getHasAudio();
+                main.post(() -> emitSnapshot(gen));
             }
         }
     }
 
-    private void refreshColdLinkLocked() {
-        if (address.isEmpty()) {
-            aclUp = false;
-            a2dpUp = false;
-            hfpUp = false;
-            return;
+    private void releaseAfterAudioLoss(long gen, BluetoothSocket socket) {
+        synchronized (lock) {
+            if (closed || gen != generation || (activeSocket != null && activeSocket != socket)
+                    || !audioLink.shouldRelease(SystemClock.uptimeMillis())) return;
+            discardReadbackLocked();
+            if (activeSocket == null) return;
+            activeSocket = null;
         }
-        BluetoothManager manager = context.getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
-        if (adapter == null || !adapter.isEnabled()) return;
+        DiagnosticLog.i(TAG, "Host AACP releasing channel after audio loss");
+        closeQuietly(socket);
+    }
+
+    // The reader can be between sockets when the headset switches to another device.
+    private void discardReadbackLocked() {
+        synchronized (stateLock) {
+            if (controlRefreshUntil == 0L) return;
+        }
+        resetCommandState();
+        if (activeSocket == null) {
+            long gen = generation;
+            main.post(() -> listener.onDisconnected(gen));
+        }
+    }
+
+    private void handleBroadcast(Intent intent) {
+        String action = intent.getAction();
+        if (action == null) return;
+        synchronized (lock) {
+            if (closed) return;
+            if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+                int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                if (state == BluetoothAdapter.STATE_ON) {
+                    syncMediaLocked();
+                    reconnectRequested = true;
+                    lock.notifyAll();
+                } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                    disconnectLinkLocked();
+                }
+                return;
+            }
+
+            BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+            String target = address;
+            long gen = generation;
+            if (device == null || target.isEmpty() || !target.equalsIgnoreCase(device.getAddress())) return;
+            if ((BluetoothDevice.ACTION_ACL_CONNECTED.equals(action) || BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action))
+                    && intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
+                        == BluetoothDevice.TRANSPORT_LE) return;
+            if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
+                int bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR);
+                if (bond == BluetoothDevice.BOND_NONE) {
+                    generation++;
+                    disconnectLinkLocked();
+                    resetCommandState();
+                    main.post(() -> listener.onBondLost(gen, target));
+                }
+            } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
+                aclUp = true;
+                linkedAtMs = SystemClock.elapsedRealtime();
+                if (activeSocket == null) reconnectRequested = true;
+                lock.notifyAll();
+            } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
+                disconnectLinkLocked();
+            } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
+                int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
+                updateAudioLocked(state == BluetoothProfile.STATE_CONNECTED, audioLink.getSco());
+            } else if (BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED.equals(action)) {
+                int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothHeadset.STATE_AUDIO_DISCONNECTED);
+                updateAudioLocked(audioLink.getA2dp(), state == BluetoothHeadset.STATE_AUDIO_CONNECTED);
+            } else if (BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED.equals(action)
+                    && intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_DISCONNECTED) {
+                updateAudioLocked(audioLink.getA2dp(), false);
+            }
+        }
+    }
+
+    private void disconnectLinkLocked() {
+        long gen = generation;
+        if (enabled && audioLink.getA2dp()) main.post(() -> listener.onAudioReadyChanged(gen, false));
+        clearLinkLocked();
+        discardReadbackLocked();
+        BluetoothSocket socket = activeSocket;
+        activeSocket = null;
+        lock.notifyAll();
+        closeQuietly(socket);
+    }
+
+    private AacpSessionPolicy.GateDecision confirmTransport(BluetoothDevice device) {
+        BluetoothProfile profile;
+        synchronized (lock) { profile = a2dpService; }
+        boolean media = false;
+        boolean classic = false;
         try {
-            BluetoothDevice device = adapter.getRemoteDevice(address);
-            if (isDeviceConnected(device, false)) {
-                aclUp = true;
-                if (linkedAtMs == 0L) linkedAtMs = SystemClock.elapsedRealtime();
-            }
-            if (NativeControlHost.isSystemAudioConnected(context, address)) {
-                a2dpUp = true;
-                aclUp = true;
-            }
-        } catch (RuntimeException ignored) {}
+            media = profile != null && profile.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED;
+            classic = device.isConnected(BluetoothDevice.TRANSPORT_BREDR);
+        } catch (RuntimeException | LinkageError error) {
+            DiagnosticLog.w(TAG, "Host AACP transport check unavailable", error);
+        }
+        return AacpSessionPolicy.INSTANCE.confirmTransport(classic, media);
     }
 
     private void runLoop() {
         int attempts = 0;
         int silentRetries = 0;
+        long reopenAtMs = 0L;
         while (true) {
             boolean currentEnabled;
             String target;
             long gen;
             boolean currentAcl;
-            boolean currentAudio;
+            boolean mediaReady;
             long currentLinkedAt;
 
             synchronized (lock) {
@@ -738,10 +744,11 @@ final class HostAacpSession {
                 }
                 if (closed) return;
                 currentEnabled = enabled;
+                reconnectRequested = false;
                 target = address;
                 gen = generation;
                 currentAcl = aclUp;
-                currentAudio = a2dpUp || hfpUp || NativeControlHost.isSystemAudioConnected(context, target);
+                mediaReady = audioLink.getCanOpen();
                 currentLinkedAt = linkedAtMs;
             }
 
@@ -754,7 +761,6 @@ final class HostAacpSession {
                 try {
                     device = adapter.getRemoteDevice(target);
                     bonded = device.getBondState() == BluetoothDevice.BOND_BONDED;
-                    if (isDeviceConnected(device, currentAcl)) currentAcl = true;
                 } catch (RuntimeException ignored) {}
             }
 
@@ -764,15 +770,22 @@ final class HostAacpSession {
 
             AacpSessionPolicy.GateDecision decision = AacpSessionPolicy.INSTANCE.evaluateGate(
                 new AacpSessionPolicy.GateInput(currentEnabled, !target.isEmpty(), bonded, btEnabled,
-                    currentAcl, currentAudio, currentLinkedAt, SystemClock.elapsedRealtime(), competing, inCall));
+                    currentAcl, mediaReady, currentLinkedAt, SystemClock.elapsedRealtime(), competing, inCall,
+                    reopenAtMs));
 
+            if (decision.getGate() == AacpSessionPolicy.Gate.CONNECT) decision = confirmTransport(device);
             if (decision.getGate() != AacpSessionPolicy.Gate.CONNECT) {
                 waitGate(gen, decision);
                 continue;
             }
 
-            synchronized (lock) { reconnectRequested = false; }
-            boolean wasSilent = runSession(adapter, device, target, gen, currentAudio, silentRetries);
+            synchronized (lock) {
+                if (closed || gen != generation || !audioLink.getCanOpen()) continue;
+                reconnectRequested = false;
+            }
+            boolean wasSilent = runSession(adapter, device, target, gen, silentRetries);
+            // Even a pending readback or a wake arriving during teardown must pass this deadline.
+            reopenAtMs = SystemClock.elapsedRealtime() + AacpSessionPolicy.REOPEN_SETTLE_MS;
 
             boolean immediateReadback;
             synchronized (stateLock) {
@@ -781,7 +794,7 @@ final class HostAacpSession {
 
             boolean externalWake;
             synchronized (lock) {
-                if (closed || gen != generation || !enabled) {
+                if (closed || gen != generation || !enabled || !audioLink.getCanOpen()) {
                     attempts = 0;
                     silentRetries = 0;
                     continue;
@@ -823,7 +836,6 @@ final class HostAacpSession {
     private void waitGate(long gen, AacpSessionPolicy.GateDecision decision) {
         synchronized (lock) {
             if (closed || gen != generation) return;
-            if (reconnectRequested && decision.getDelayMs() == 0L) reconnectRequested = false;
             if (decision.getDelayMs() <= 0L) {
                 while (!closed && gen == generation && !reconnectRequested) {
                     try { lock.wait(); } catch (InterruptedException ignored) { return; }
@@ -842,7 +854,7 @@ final class HostAacpSession {
     }
 
     private boolean runSession(BluetoothAdapter adapter, BluetoothDevice device, String target,
-            long gen, boolean audioRoute, int silentRetries) {
+            long gen, int silentRetries) {
         BluetoothSocket socket = null;
         ScheduledFuture<?> connectTimeout = null;
         ScheduledFuture<?> silentWatchdog = null;
@@ -855,10 +867,7 @@ final class HostAacpSession {
             AirCoreGuard.releaseRomSession(device);
             socket = HostClassicTransport.create(adapter, device);
             synchronized (lock) {
-                if (closed || !enabled || gen != generation) {
-                    closeQuietly(socket);
-                    return false;
-                }
+                if (closed || !enabled || gen != generation || !audioLink.getCanOpen()) return false;
                 activeSocket = socket;
             }
             final BluetoothSocket connectingSocket = socket;
@@ -869,18 +878,15 @@ final class HostAacpSession {
             socket.connect();
             connectTimeout.cancel(false);
 
-            boolean liveA2dp;
             synchronized (lock) {
-                if (closed || !enabled || gen != generation) return false;
-                liveA2dp = a2dpUp;
+                if (closed || !enabled || gen != generation || activeSocket != socket
+                        || !audioLink.getCanOpen()) return false;
             }
-            if (!liveA2dp) liveA2dp = NativeControlHost.isSystemAudioConnected(context, target);
-            boolean liveAudio = audioRoute || liveA2dp;
             long socketSession = socketSessionSeq.incrementAndGet();
             boolean wasReadback = commands.opened();
             synchronized (stateLock) {
                 sessionConnected = true;
-                lastAudioRoute = liveAudio;
+                lastAudioRoute = true;
                 if (!wasReadback || controlRefreshUntil <= SystemClock.elapsedRealtime()) {
                     lastControls.clear();
                     lastEqualizer = null;
@@ -889,7 +895,7 @@ final class HostAacpSession {
             }
             DiagnosticLog.i(TAG, "Host AACP L2CAP channel connected (session=" + socketSession
                 + (wasReadback ? ", readback" : "") + ")");
-            listener.onConnected(gen, liveAudio, liveA2dp, wasReadback);
+            listener.onConnected(gen, true, true, wasReadback);
 
             OutputStream output = socket.getOutputStream();
             List<byte[]> frames = AacpSessionPolicy.INSTANCE.handshakeFrames();
@@ -1027,7 +1033,10 @@ final class HostAacpSession {
             if (connectTimeout != null) connectTimeout.cancel(false);
             if (silentWatchdog != null) silentWatchdog.cancel(false);
             synchronized (lock) {
-                if (activeSocket == socket) activeSocket = null;
+                if (socket != null && activeSocket == socket) {
+                    activeSocket = null;
+                    reconnectRequested = false;
+                }
             }
             closeQuietly(socket);
             final AtomicBoolean preserved = new AtomicBoolean(false);
@@ -1128,17 +1137,6 @@ final class HostAacpSession {
         List<Integer> out = new ArrayList<>(eq.length);
         for (int v : eq) out.add(v);
         return out;
-    }
-
-    private static boolean isDeviceConnected(BluetoothDevice device, boolean fallback) {
-        try {
-            Method method = BluetoothDevice.class.getDeclaredMethod("isConnected");
-            method.setAccessible(true);
-            Object result = method.invoke(device);
-            return result instanceof Boolean ? (Boolean) result : fallback;
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
-            return fallback;
-        }
     }
 
     private static boolean hasCompetingOutput(AudioManager audio, String boundAddress) {

@@ -158,6 +158,19 @@ class ControlCommandsTest {
         assertFalse(commands.claimReadback(mode))
     }
 
+    @Test fun settingReadbackCannotReopenAfterMediaMovedAway() {
+        val link = AacpSessionPolicy.AudioLink()
+        link.update(true, false, 0L)
+        val mode = accept(ControlCommands.MODE, listOf(2))
+        assertTrue(commands.sent(mode))
+        link.update(false, false, 50L)
+        assertFalse(commands.prepareReadback(session = 7) { link.canOpen })
+        commands.disconnected { assertFalse(it) }
+        assertFalse(commands.isCurrent(mode))
+        link.update(true, false, 5_000L)
+        assertFalse(commands.opened())
+    }
+
     @Test fun readbackSessionsAreTrackedAcrossReconnects() {
         assertFalse(commands.opened())
         commands.prepareReadback(session = 7)
