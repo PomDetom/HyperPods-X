@@ -1037,6 +1037,10 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private void onHostConversation(long generation, String devAddress, Event.Conversation conv) {
         synchronized (this) {
             if (closed || !hostOwned || generation != sessionGeneration || !devAddress.equalsIgnoreCase(address)) {
+                DiagnosticLog.i(HostConversation.TAG, "Conversation 0x4B ignored: subtype=" + conv.getSubtype()
+                    + " status=" + conv.getStatus() + " closed=" + closed + " owned=" + hostOwned
+                    + " generationMatch=" + (generation == sessionGeneration)
+                    + " addressMatch=" + devAddress.equalsIgnoreCase(address));
                 return;
             }
         }

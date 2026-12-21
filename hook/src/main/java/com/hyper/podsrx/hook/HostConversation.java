@@ -23,9 +23,7 @@ import java.util.List;
  * {@link ConversationAudioHost} in-process without the App process.
  */
 final class HostConversation {
-    private static final String TAG = "HyperPods-Conversation";
-    private static final long CHECK_INTERVAL_MS = 250L;
-    private static final long KEEPALIVE_INTERVAL_MS = 500L;
+    static final String TAG = "HyperPods-Conversation";
 
     private enum MediaPhase { IDLE, STARTING, ACTIVE, STOPPING, UNCONFIRMED }
 
@@ -66,13 +64,14 @@ final class HostConversation {
     private long mediaGeneration;
     private long mediaSession;
     private long nextSessionId;
+    private int keepaliveAcks;
     private boolean hostActive;
     private int players;
     private String mediaStatus = "";
     private HubBundles.Conversation lastSnapshot = HubBundles.Conversation.IDLE;
 
-    private final Runnable check = this::refresh;
-    private final Runnable keepalive = this::sendKeepalive;
+    private final ConversationTimers timers = new ConversationTimers(
+        main::postDelayed, main::removeCallbacks, this::refresh, this::sendKeepalive);
     private final AudioManager.AudioPlaybackCallback playback = new AudioManager.AudioPlaybackCallback() {
         @Override public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> configs) {
             refresh();
@@ -148,6 +147,7 @@ final class HostConversation {
             if (control28Value == value && control28Pending == pending) return;
             control28Value = value;
             control28Pending = pending;
+            DiagnosticLog.i(TAG, "Conversation control 0x28 value=" + value + " pending=" + pending);
             refresh();
         });
     }
@@ -178,41 +178,53 @@ final class HostConversation {
     void onEvent(Event.Conversation event, String devAddress) {
         final long receivedAt = SystemClock.elapsedRealtime();
         onMain(() -> {
-            if (!hostOwned || !connected || devAddress == null || !address.equalsIgnoreCase(devAddress) || event == null) {
+            if (event == null) return;
+            if (!hostOwned || !connected || !address.equalsIgnoreCase(devAddress)) {
+                DiagnosticLog.i(TAG, "Conversation 0x4B ignored: subtype=" + event.getSubtype()
+                    + " status=" + event.getStatus() + " owned=" + hostOwned + " connected=" + connected
+                    + " addressMatch=" + address.equalsIgnoreCase(devAddress));
                 return;
             }
-            int prevSubtype = subtype;
-            int prevStatus = rawStatus;
             events++;
             subtype = event.getSubtype();
             rawStatus = event.getStatus();
-            if (prevSubtype != subtype || prevStatus != rawStatus) {
-                DiagnosticLog.i(TAG, "Host conversation event: subtype=" + subtype + " status=" + rawStatus);
-            }
+            long now = SystemClock.elapsedRealtime();
             if (subtype != 1) {
+                logEvent(now - receivedAt, "unsupported_subtype", ConversationAction.NONE);
                 emit();
                 return;
             }
             boolean ended = rawStatus == 6 || rawStatus == 7 || rawStatus == 8 || rawStatus == 9;
             if (ended) blockedUntilEnd = false;
-            long now = SystemClock.elapsedRealtime();
-            boolean allowed = unavailableReason() == null && !blockedUntilEnd;
-            ConversationAction action = policy.status(rawStatus, allowed, now);
+            String gate = blockedUntilEnd ? "blocked_until_end" : unavailableReason();
+            ConversationAction action = policy.status(rawStatus, gate == null, now);
+            logEvent(now - receivedAt, gate, action);
             switch (action) {
                 case START -> {
                     starts++;
                     acquire(receivedAt);
                 }
                 case RELEASE -> {
-                    if (ended) ends++;
-                    else blockedUntilEnd = true;
-                    release(ended ? "conversation_ended" : "round_stopped");
+                    if (ended) {
+                        ends++;
+                        release("conversation_ended");
+                    } else {
+                        blockedUntilEnd = true;
+                        release(gate != null ? gate : "safety_timeout");
+                    }
                 }
-                case NONE -> Unit();
+                case NONE -> {}
             }
-            schedule();
             emit();
         });
+    }
+
+    private void logEvent(long queueMs, String gate, ConversationAction action) {
+        DiagnosticLog.i(TAG, "Host conversation event: subtype=" + subtype + " status=" + rawStatus
+            + " opcode=0x4B event=" + events + " control28=" + control28Value + " pending=" + control28Pending
+            + " inEar=" + (wear == null ? -1 : wear.getInEarCount()) + " source=" + audioSource
+            + " phase=" + mediaPhase + " gate=" + (gate == null ? "ok" : gate)
+            + " action=" + action + " queueMs=" + queueMs);
     }
 
     void onDisconnected() {
@@ -252,10 +264,11 @@ final class HostConversation {
         }
     }
 
-    private void Unit() {}
-
     private void refresh() {
-        if (closed || !ReloadLifecycle.isActive()) return;
+        if (closed || !ReloadLifecycle.isActive()) {
+            timers.stop();
+            return;
+        }
         String reason = unavailableReason();
         if (policy.check(reason == null, SystemClock.elapsedRealtime()) == ConversationAction.RELEASE) {
             blockedUntilEnd = true;
@@ -263,16 +276,19 @@ final class HostConversation {
         } else {
             emit();
         }
-        schedule();
     }
 
     private String unavailableReason() {
         if (mediaPhase == MediaPhase.STOPPING) return "stopping";
         if (mediaPhase == MediaPhase.UNCONFIRMED) return "unconfirmed_restore";
         if (!hostOwned || !connected) return "not_connected";
-        if (control28Pending || control28Value != 1) return "conversation_disabled";
-        if (wear == null || wear.getInEarCount() <= 0) return "not_worn";
-        if (audio == null || audio.getMode() != AudioManager.MODE_NORMAL) return "in_call";
+        if (control28Pending) return "control_pending";
+        if (control28Value < 0) return "control_unknown";
+        if (control28Value != 1) return "conversation_disabled";
+        if (wear == null) return "wear_unknown";
+        if (wear.getInEarCount() <= 0) return "not_worn";
+        if (audio == null) return "audio_unavailable";
+        if (audio.getMode() != AudioManager.MODE_NORMAL) return "in_call";
         if (!routeMatches(address)) return "wrong_route";
         if (!audio.isMusicActive()) return "not_playing";
         return null;
@@ -296,20 +312,24 @@ final class HostConversation {
 
     private void acquire(long receivedAt) {
         if (mediaPhase != MediaPhase.IDLE) {
+            DiagnosticLog.w(TAG, "Conversation start skipped: phase=" + mediaPhase);
             policy.cancel();
             blockedUntilEnd = true;
             emit();
             return;
         }
-        if (unavailableReason() != null) {
+        String unavailable = unavailableReason();
+        if (unavailable != null) {
             blockedUntilEnd = true;
-            release("unavailable");
+            DiagnosticLog.i(TAG, "Conversation start skipped: gate=" + unavailable);
+            release(unavailable);
             return;
         }
         ConversationAudioHost bridge = ConversationAudioHost.current();
         if (bridge == null) {
             blockedUntilEnd = true;
             mediaStatus = "bridge_unavailable";
+            DiagnosticLog.w(TAG, "Conversation start skipped: bridge_unavailable");
             release("bridge_unavailable");
             return;
         }
@@ -317,6 +337,8 @@ final class HostConversation {
         final long sessionId = ++nextSessionId;
         mediaPhase = MediaPhase.STARTING;
         mediaSession = sessionId;
+        keepaliveAcks = 0;
+        timers.scheduleCheck();
         mediaStatus = "";
         hostActive = false;
         players = 0;
@@ -328,15 +350,14 @@ final class HostConversation {
         req.putLong("captured", SystemClock.elapsedRealtime());
         req.putString("address", address);
         bridge.dispatchLocal(ConversationWire.START, req, reply -> onMain(() -> {
-            if (gen != mediaGeneration || (mediaPhase != MediaPhase.STARTING && mediaPhase != MediaPhase.ACTIVE)) {
-                return;
-            }
+            if (gen != mediaGeneration || mediaPhase != MediaPhase.STARTING) return;
             long replySession = reply.getLong("session", 0L);
             boolean validSession = replySession > 0L && replySession == sessionId;
             mediaStatus = trimStatus(reply.getString("status"));
             if (!validSession || !reply.getBoolean("ok")) {
                 blockedUntilEnd = true;
-                DiagnosticLog.w(TAG, "Host conversation start failed: " + mediaStatus);
+                DiagnosticLog.w(TAG, "Host conversation start failed: session=" + sessionId
+                    + " replySession=" + replySession + " status=" + mediaStatus);
                 release("start_failed");
                 return;
             }
@@ -347,11 +368,9 @@ final class HostConversation {
                 release("media_ended");
                 return;
             }
-            if (mediaPhase == MediaPhase.STARTING) {
-                long ackAt = SystemClock.elapsedRealtime();
-                DiagnosticLog.i(TAG, "Host conversation ducking started (players=" + players
-                    + ", ackMs=" + (ackAt - receivedAt) + ")");
-            }
+            long ackAt = SystemClock.elapsedRealtime();
+            DiagnosticLog.i(TAG, "Host conversation ducking started (session=" + sessionId + ", players=" + players
+                + ", ackMs=" + (ackAt - receivedAt) + ")");
             mediaPhase = MediaPhase.ACTIVE;
             String reason = unavailableReason();
             if (!hostOwned || !connected || !policy.getActive() || reason != null) {
@@ -361,7 +380,7 @@ final class HostConversation {
                 blockedUntilEnd = true;
                 release("safety_timeout");
             } else {
-                schedule();
+                timers.onMediaAck();
                 emit();
             }
         }));
@@ -371,7 +390,11 @@ final class HostConversation {
         if (closed || !ReloadLifecycle.isActive()) return;
         if (mediaPhase != MediaPhase.ACTIVE || !policy.getActive() || mediaSession <= 0L) return;
         ConversationAudioHost bridge = ConversationAudioHost.current();
-        if (bridge == null) return;
+        if (bridge == null) {
+            blockedUntilEnd = true;
+            release("bridge_unavailable");
+            return;
+        }
         final long gen = mediaGeneration;
         final long sessionId = mediaSession;
         Bundle req = new Bundle();
@@ -385,18 +408,19 @@ final class HostConversation {
             players = hostActive ? Math.max(0, reply.getInt("players", 0)) : 0;
             if (!reply.getBoolean("ok") || !hostActive) {
                 blockedUntilEnd = true;
+                DiagnosticLog.w(TAG, "Conversation keepalive failed: session=" + sessionId + " status=" + mediaStatus);
                 release("keepalive_ended");
                 return;
             }
-            schedule();
+            keepaliveAcks++;
+            timers.onMediaAck();
             emit();
         }));
     }
 
     private void release(String reason) {
         policy.cancel();
-        main.removeCallbacks(check);
-        main.removeCallbacks(keepalive);
+        timers.stop();
         if (mediaPhase == MediaPhase.IDLE) {
             emit();
             return;
@@ -405,6 +429,8 @@ final class HostConversation {
             emit();
             return;
         }
+        DiagnosticLog.i(TAG, "Conversation stop: session=" + mediaSession + " reason=" + reason
+            + " phase=" + mediaPhase + " keepaliveAcks=" + keepaliveAcks);
         ConversationAudioHost bridge = ConversationAudioHost.current();
         if (bridge == null) {
             markUnconfirmed("bridge_unavailable");
@@ -429,7 +455,7 @@ final class HostConversation {
                 mediaPhase = MediaPhase.IDLE;
                 hostActive = false;
                 players = 0;
-                DiagnosticLog.i(TAG, "Host conversation ducking restored (" + reason + ")");
+                DiagnosticLog.i(TAG, "Host conversation ducking restored (" + reason + ") session=" + expectedSession);
                 emit();
             } else {
                 markUnconfirmed(mediaStatus);
@@ -443,17 +469,6 @@ final class HostConversation {
         mediaStatus = status == null ? "" : status;
         DiagnosticLog.w(TAG, "Host conversation restore unconfirmed: " + mediaStatus);
         emit();
-    }
-
-    private void schedule() {
-        main.removeCallbacks(check);
-        main.removeCallbacks(keepalive);
-        if (!closed && policy.getActive()) {
-            main.postDelayed(check, CHECK_INTERVAL_MS);
-            if (mediaPhase == MediaPhase.ACTIVE) {
-                main.postDelayed(keepalive, KEEPALIVE_INTERVAL_MS);
-            }
-        }
     }
 
     private void emit() {

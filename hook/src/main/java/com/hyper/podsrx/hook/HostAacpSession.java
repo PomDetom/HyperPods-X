@@ -951,11 +951,16 @@ final class HostAacpSession implements BluetoothProfile.ServiceListener {
                         List<Integer> raw = ctrl.getValue();
                         int[] values = new int[raw.size()];
                         for (int i = 0; i < raw.size(); i++) values[i] = raw.get(i);
+                        int[] previous;
                         synchronized (stateLock) {
-                            lastControls.put(ctrl.getId(), values);
+                            previous = lastControls.put(ctrl.getId(), values);
                             if (commands.endsReadback(ctrl.getId(), socketSession)) {
                                 controlRefreshUntil = 0L;
                             }
+                        }
+                        if (ctrl.getId() == 0x0d && values.length > 0 && !Arrays.equals(previous, values)) {
+                            DiagnosticLog.i(HostConversation.TAG, "Listening mode 0x0D value=" + values[0]
+                                + " socketSession=" + socketSession);
                         }
                         if (ctrl.getId() == MotionCodec.OWNERSHIP_CONTROL && values.length > 0) {
                             listener.onMotionOwner(gen, values[0]);
@@ -1014,7 +1019,10 @@ final class HostAacpSession implements BluetoothProfile.ServiceListener {
                             DiagnosticLog.i(TAG, "Host AACP card status: " + flags);
                         }
                     } else if (event instanceof Event.Unknown unk) {
-                        if (seenUnknownOpcodes.add(unk.getOpcode())) {
+                        if (unk.getOpcode() == 0x4b) {
+                            DiagnosticLog.w(HostConversation.TAG, "Unsupported 0x4B frame length=" + unk.getLength()
+                                + " socketSession=" + socketSession);
+                        } else if (seenUnknownOpcodes.add(unk.getOpcode())) {
                             DiagnosticLog.i(TAG, "Host AACP unknown opcode=0x"
                                 + Integer.toHexString(unk.getOpcode()) + " len=" + unk.getLength());
                         }

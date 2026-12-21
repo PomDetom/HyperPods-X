@@ -287,13 +287,20 @@ final class ConversationAudioHost {
         long now = SystemClock.elapsedRealtime();
         try {
             checkAddress(address);
-            if (now - lastHeartbeat > HEARTBEAT_MS || now >= deadline
-                    || audio.getMode() != AudioManager.MODE_NORMAL || !owner.isBinderAlive()) {
+            String cause = null;
+            if (now - lastHeartbeat > HEARTBEAT_MS) cause = "heartbeat_timeout";
+            else if (now >= deadline) cause = "safety_timeout";
+            else if (audio.getMode() != AudioManager.MODE_NORMAL) cause = "in_call";
+            else if (!owner.isBinderAlive()) cause = "owner_lost";
+            if (cause != null) {
+                DiagnosticLog.i(TAG, "Conversation watchdog: session=" + session + " reason=" + cause
+                    + " heartbeatAgeMs=" + (now - lastHeartbeat));
                 stop(HookStrings.get(context, R.string.hook_session_timeout_restore));
                 return;
             }
             List<Candidate> current = candidates(address);
             if (current.isEmpty()) {
+                DiagnosticLog.i(TAG, "Conversation watchdog: session=" + session + " reason=no_matching_tracks");
                 stop(HookStrings.get(context, R.string.hook_route_lost_restore));
                 return;
             }

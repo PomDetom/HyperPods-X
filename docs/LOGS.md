@@ -24,6 +24,20 @@
 | `hosts/` | 各被注入宿主（系统设置、小米蓝牙、设备互联）中本模块生成的运行时日志 |
 | `collection-status.txt` | 各宿主日志抓取状态汇总，便于确认是否有宿主未就绪或未生效 |
 
+### 对话感知漏触发
+
+记录开口时间、前方人声是否变清晰、媒体是否降音。复现后尽快导出，重启小米蓝牙进程会清空宿主日志。打开 `hosts/com.xiaomi.bluetooth.log`，按 UTC 时间查找 `HyperPods-Conversation`。若文件缺失，先检查 `collection-status.txt`。
+
+| 记录 | 排查要点 |
+| --- | --- |
+| `0x28`、`0x0D` | 对话感知开关回读 `value=1` 且 `pending=false` 表示已开启。`0x0D` 记录聆听模式回读变化，耳机临时增强人声时不一定回报模式切换。 |
+| `opcode=0x4B` | 每条已解析的对话事件包含序号、子类型和状态码。当前策略将 `subtype=1` 的状态 1–3 视为开始，6–9 视为结束。只有结束记录时，先核对日志覆盖时间、通道重连、`ignored` 和 `Unsupported` 记录。 |
+| `gate`、`action` | 开始事件的 `gate` 显示降音条件，如 `not_playing`（无媒体播放）、`wrong_route`（输出设备不匹配）、`blocked_until_end`（本轮已中止，等待结束）。`phase` 是处理事件前的媒体状态。重复开始事件在降音期间返回 `action=NONE`。 |
+| `action=START` | 宿主准备申请降音。继续检查 `ducking started` 的音轨数与确认耗时，或 `start skipped`、`start failed` 的原因。 |
+| `Conversation stop`、`Conversation watchdog` | 按 `session` 关联恢复原因和成功保活次数 `keepaliveAcks`。若为 `heartbeat_timeout`，检查距上次保活的时间 `heartbeatAgeMs`。 |
+
+这些记录反映手机收到的事件和媒体控制结果。缺少开始事件时，单凭日志无法区分耳机未识别讲话、上报中断或记录已被覆盖。
+
 ---
 
 ## 3. 隐私与数据安全
