@@ -25,6 +25,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
@@ -42,6 +43,8 @@ final class PopupConnection extends BroadcastReceiver implements BluetoothProfil
     private final BluetoothDevice device;
     private BluetoothProfile a2dp;
     private BluetoothProfile profileProxy;
+    private View content;
+    private int originalBottomMargin;
     private LinearLayout footer;
     private TextView status;
     private Button button;
@@ -60,8 +63,8 @@ final class PopupConnection extends BroadcastReceiver implements BluetoothProfil
     void attach(View root) {
         if (!bound() || device.getBondState() != BluetoothDevice.BOND_BONDED) return;
         Context context = root.getContext();
-        View battery = NativeAirPodsDialogAdapter.find(root, context, "textViewHeadsetBattery");
-        if (battery == null || !(battery.getParent() instanceof RelativeLayout group)) return;
+        content = NativeAirPodsDialogAdapter.find(root, context, "groupConnectSuccess");
+        if (content == null || !(content.getParent() instanceof RelativeLayout dialog)) return;
         float density = context.getResources().getDisplayMetrics().density;
         footer = new LinearLayout(context);
         footer.setOrientation(LinearLayout.VERTICAL);
@@ -70,30 +73,54 @@ final class PopupConnection extends BroadcastReceiver implements BluetoothProfil
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setGravity(Gravity.CENTER);
         status.setTextSize(14);
+        status.setPadding(0, 0, 0, Math.round(8 * density));
+        status.setText(HookStrings.get(activity, R.string.hook_popup_failed));
         footer.addView(status);
         button = new Button(context);
         button.setAllCaps(false);
         button.setTextSize(16);
         button.setTextColor(Color.WHITE);
+        button.setMinHeight(Math.round(48 * density));
+        button.setPadding(0, Math.round(8 * density), 0, Math.round(8 * density));
         GradientDrawable shape = new GradientDrawable();
         shape.setCornerRadius(24 * density);
         shape.setColor(0xff0067ed);
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), shape, null));
         button.setOnClickListener(view -> connect());
-        footer.addView(button, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-            Math.round(48 * density)));
-        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(Math.round(264 * density),
-            ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.addRule(RelativeLayout.BELOW, battery.getId());
-        lp.addRule(RelativeLayout.CENTER_HORIZONTAL);
-        lp.topMargin = Math.round(12 * density);
-        group.addView(footer, lp);
+        footer.addView(button, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        originalBottomMargin = ((RelativeLayout.LayoutParams) content.getLayoutParams()).bottomMargin;
+        dialog.post(() -> attachFooter(dialog, density));
         if (request.getBooleanExtra("native_connected", false)) update(BluetoothProfile.STATE_CONNECTED);
         else render();
         activity.registerReceiver(this, new IntentFilter(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED),
             null, main, Context.RECEIVER_EXPORTED);
         registered = true;
         adapter.getProfileProxy(activity.getApplicationContext(), this, BluetoothProfile.A2DP);
+    }
+
+    private void attachFooter(RelativeLayout dialog, float density) {
+        if (closed) return;
+        // MIUIX's custom frame ends 32dp above the card edge. Its scroll view ends another
+        // 16dp higher. Anchor to the frame and reserve only the overlap in the centered group.
+        View panel = dialog;
+        while (panel.getParent() instanceof View parent && parent.getId() != android.R.id.custom) {
+            panel = parent;
+        }
+        if (panel.getParent() instanceof FrameLayout frame && frame.getId() == android.R.id.custom) {
+            int inset = Math.round(32 * density);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+            lp.setMargins(inset, 0, inset, 0);
+            int gap = panel.getPaddingBottom();
+            footer.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> reserveSpace(b - t - gap));
+            frame.addView(footer, lp);
+        } else {
+            RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+            footer.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> reserveSpace(b - t));
+            dialog.addView(footer, lp);
+        }
     }
 
     private boolean bound() {
@@ -216,14 +243,15 @@ final class PopupConnection extends BroadcastReceiver implements BluetoothProfil
 
     void render() {
         if (footer == null || closed) return;
-        footer.setVisibility(bound() ? View.VISIBLE : View.GONE);
         State state = policy.getState();
         request.putExtra("native_connected", state == State.CONNECTED);
-        boolean showStatus = state == State.FAILED || state == State.CONNECTED;
-        status.setVisibility(showStatus ? View.VISIBLE : View.GONE);
-        if (showStatus) status.setText(HookStrings.get(activity,
-            state == State.CONNECTED ? R.string.hook_connected : R.string.hook_popup_failed));
-        button.setVisibility(state == State.CONNECTED ? View.GONE : View.VISIBLE);
+        boolean showAction = state != State.CONNECTED && bound();
+        footer.setVisibility(showAction ? View.VISIBLE : View.GONE);
+        if (!showAction) {
+            reserveSpace(0);
+            return;
+        }
+        status.setVisibility(state == State.FAILED ? View.VISIBLE : View.GONE);
         button.setEnabled(state != State.CONNECTING);
         button.setAlpha(button.isEnabled() ? 1f : 0.6f);
         button.setText(HookStrings.get(activity, switch (state) {
@@ -231,6 +259,14 @@ final class PopupConnection extends BroadcastReceiver implements BluetoothProfil
             case FAILED -> R.string.hook_popup_retry;
             default -> R.string.hook_popup_connect;
         }));
+    }
+
+    private void reserveSpace(int height) {
+        RelativeLayout.LayoutParams lp = (RelativeLayout.LayoutParams) content.getLayoutParams();
+        int margin = originalBottomMargin + Math.max(0, height);
+        if (lp.bottomMargin == margin) return;
+        lp.bottomMargin = margin;
+        content.setLayoutParams(lp);
     }
 
     void close() {
@@ -243,6 +279,9 @@ final class PopupConnection extends BroadcastReceiver implements BluetoothProfil
         } catch (RuntimeException error) {
             DiagnosticLog.w("HyperPods-X", "Headset popup cleanup unavailable", error);
         }
-        if (footer != null && footer.getParent() instanceof ViewGroup parent) parent.removeView(footer);
+        if (footer != null && footer.getParent() instanceof ViewGroup parent) {
+            reserveSpace(0);
+            parent.removeView(footer);
+        }
     }
 }

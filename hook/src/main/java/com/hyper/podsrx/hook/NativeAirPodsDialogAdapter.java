@@ -427,7 +427,10 @@ final class NativeAirPodsDialogAdapter {
             if(label!=null)label.setText(validLevel(amount)?amount+"%"+(history?HookStrings.get(host, R.string.hook_previous_reading):""):"—");
         }
         TextView caption=(TextView)find(root,host,"textCharacters");
-        if(caption!=null)caption.setText(request.getBooleanExtra("hyperpods_preview",false)?HookStrings.get(host, R.string.hook_popup_preview):connected(request)?HookStrings.get(host, R.string.hook_connected):HookStrings.get(host, R.string.hook_case_opened));
+        if(caption!=null){
+            if(request.getBooleanExtra("hyperpods_preview",false))caption.setText(HookStrings.get(host,R.string.hook_popup_preview));
+            else caption.setVisibility(View.GONE);
+        }
         for(String id:new String[]{"imageViewBoxLayout","textViewBoxBattery","textViewBoxBatteryPercent"}){
             View box=find(root,host,id);if(box!=null)box.setVisibility(View.VISIBLE);
         }
